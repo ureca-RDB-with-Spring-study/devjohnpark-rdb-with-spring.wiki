@@ -5,63 +5,17 @@
 
 따라서 실무에서는 사용자가 적은 **새벽 시간**을 이용해 점검 시간에 맞춰 작업하는 것이 일반적이다. **예를들면 주문 테이블에 `ALTER TABLE` 명령을 내린다면 주문이 안될수도있다. 데이터베이스에서 해당 작업을 모두 수행할때까지 외부에서 들어오는 주문 테이블 관련 쿼리를 모두 막아버릴수있기 때문이다.**
 
-**참고로 최신 버전의 MySQL에서는 열을 추가하는 것 정도는 실시간으로 적용해도 크게 문제가 되지는 않는다.** 그래도 대부분의 라이브 변경 작업은 데이터베이스 버전에 맞는 매뉴얼을 확인한 다음에 **어느정도 잠금이 발생하는지, 라이브 상황에 수행할 수 있는지 확인한 다음에 실행하는 것을 권장**한다. **즉, 테스트 후 라이브 서버에 적용한다.**a
+**참고로 최신 버전의 MySQL에서는 열을 추가하는 것 정도는 실시간으로 적용해도 크게 문제가 되지는 않는다.** 그래도 대부분의 라이브 변경 작업은 데이터베이스 버전에 맞는 매뉴얼을 확인한 다음에 **어느정도 잠금이 발생하는지, 라이브 상황에 수행할 수 있는지 확인한 다음에 실행하는 것을 권장**한다. **즉, 테스트 후 라이브 서버에 적용한다.**
+
+그러므로 다량의 트래픽이 발생하는 상황에서 `ALTER TABLE`을 적용하면 락이 걸리는지 확인하기 위해서 실험을 수행하였다.
 
 ---
-## 2.  `ALTER TABLE` 실험전, 컬럼 추가 전략 생각해보기 
-
-MySQL은 `NOT NULL` 컬럼 추가 시 기존 행에 타입별 암묵적 기본값을 자동으로 채운다.
-
-```mysql
-ALTER TABLE orders
-ADD COLUMN payment_method VARCHAR(50) NOT NULL;
-
-0 row(s) afected Records: 0  Duplicates: 0  Warnings: 0
-```
-
-| 타입       | 암묵적 기본값             |
-| -------- | ------------------- |
-| VARCHAR  | '' (빈 문자열)          |
-| INT      | 0                   |
-| DATETIME | 0000-00-00 00:00:00 |
-### 1. 컬럼을 NULL 허용으로 추가 or 기본값으로 초기화
-
-하지만 빈 문자열이나 0이 **비즈니스적으로 유효한 값이 아니라면 문제가 발생**한다.  위의 예시에서 `grade` 빈 문자열을 유효한 값이 아니면 `NULL` 값이어야한다. 따라서 `NULL`값을 허용하게끔 컬럼을 추가한다.
-```mysql
-ALTER TABLE customers
-ADD COLUMN payment_method VARCHAR(50) NULL; -- NULL 생략 가능
-
-ALTER TABLE customers
-ADD COLUMN payment_method VARCHAR(50) NULL DEFAULT 'UNKNOWN';
-```
-
-### 2. 기존 데이터 업데이트
-
-컬럼을 NULL 허용으로 추가했을시, 비지니스에서 유효한 값을 채울수 있다면 트래픽이 적은시간대에 데이터를 업데이트한다.
-```mysql
-UPDATE orders
-SET payment_method = 'UNKNOWN'
-WHERE payment_method IS NULL;
-```
-
-### 3. 애플리케이션에서 해당 컬럼 값을 저장하도록 배포 
-
-만일, 전화번호 phone 같은 컬럼이 추가되었다면 사용자에게 컬럼 값을 받으므로 애플리케이션에서 해당 값을 저장하도록 배포한다.
-
-### 4. 나중에 NOT NULL 제약 추가
-
-`NULL` 값이 오면 안되는 컬럼의 경우에는 트래픽이 적을때 제약 추가한다.
- ```mysql
- ALTER TABLE customers MODIFY COLUMN phone VARCHAR(20) NOT NULL;
- ```
-
----
-## 3. 라이브 서버 컬럼 추가 / 삭제 / 타입 변경 실험
+## 2. 라이브 서버 컬럼 추가 / 삭제 / 타입 변경 실험
 
 [[MySQL Online DDL 실험 보고서 (5M건)]]: 대량의 데이터를 적재하고 다량의 트래픽을 발생 도중에 `ALTER TABLE`로 인한 서비스 장애가 어느정도 발생하는지 관측해본다.
 
 ---
-## 4. ALTER TABLE(DDL) 알고리즘 정리
+## 3. ALTER TABLE(DDL) 알고리즘 정리
 
 MySQL의 ALTER TABLE은 작업 종류에 따라 COPY, INPLACE, INSTANT 중 하나의 DDL 알고리즘으로 수행된다. 
 
@@ -141,7 +95,61 @@ ALTER TABLE orders MODIFY COLUMN order_id BIGINT AUTO_INCREMENT, ALGORITHM=COPY;
 수백만 ~ 수천만 데이터가 적재된 orders 테이블에서 `INT` -> `BIGINT` 변경은 상황에 따라 테이블 재구성이 필요해서 매우 무거운 작업이 될 수 있다.
 
 ---
-## 5. 운영시 컬럼 타입 변경은 어떻게 수행하여야할까? (실험 전)
+## 4.  `ALTER TABLE` 컬럼 추가/삭제 전략 생각해보기 
+
+
+다음과 같이 컬럼 추가나 삭제에 큰 비용이 드는 특이사항이 아니라면 `INSTANT` DDL 알고리즘이 적용되기 때문에 트래픽 낮은 시간에 적용하면 문제가 발생하지는 않을것이다.
+* 추가하거나 삭제하려는 컬럼이 인덱스에 포함되어 있음
+- 외래 키 제약에 사용됨
+- 컬럼 정의가 복잡한 경우
+
+MySQL은 `NOT NULL` 컬럼 추가 시 기존 행에 타입별 암묵적 기본값을 자동으로 채운다.
+
+```mysql
+ALTER TABLE orders
+ADD COLUMN payment_method VARCHAR(50) NOT NULL;
+
+0 row(s) afected Records: 0  Duplicates: 0  Warnings: 0
+```
+
+| 타입       | 암묵적 기본값             |
+| -------- | ------------------- |
+| VARCHAR  | '' (빈 문자열)          |
+| INT      | 0                   |
+| DATETIME | 0000-00-00 00:00:00 |
+### 1. 컬럼을 NULL 허용으로 추가 or 기본값으로 초기화
+
+하지만 빈 문자열이나 0이 **비즈니스적으로 유효한 값이 아니라면 문제가 발생**한다.  위의 예시에서 `grade` 빈 문자열을 유효한 값이 아니면 `NULL` 값이어야한다. 따라서 `NULL`값을 허용하게끔 컬럼을 추가한다.
+```mysql
+ALTER TABLE customers
+ADD COLUMN payment_method VARCHAR(50) NULL; -- NULL 생략 가능
+
+ALTER TABLE customers
+ADD COLUMN payment_method VARCHAR(50) NULL DEFAULT 'UNKNOWN';
+```
+
+### 2. 기존 데이터 업데이트
+
+컬럼을 NULL 허용으로 추가했을시, 비지니스에서 유효한 값을 채울수 있다면 트래픽이 적은시간대에 데이터를 업데이트한다.
+```mysql
+UPDATE orders
+SET payment_method = 'UNKNOWN'
+WHERE payment_method IS NULL;
+```
+
+### 3. 애플리케이션에서 해당 컬럼 값을 저장하도록 배포 
+
+만일, 전화번호 phone 같은 컬럼이 추가되었다면 사용자에게 컬럼 값을 받으므로 애플리케이션에서 해당 값을 저장하도록 배포한다.
+
+### 4. 나중에 NOT NULL 제약 추가
+
+`NULL` 값이 오면 안되는 컬럼의 경우에는 트래픽이 적을때 제약 추가한다.
+ ```mysql
+ ALTER TABLE customers MODIFY COLUMN phone VARCHAR(20) NOT NULL;
+ ```
+
+---
+## 5. 운영시 컬럼 타입 변경은 어떻게 수행하여야할까?
 
 운영에서 컬럼 타입 변경은 보통 **직접 `MODIFY COLUMN` 한 번으로 처리하지 않는 것이 안전하다.** 특히 큰 테이블, 트래픽이 있는 테이블, PK/FK 컬럼이면 더 조심해야 한다.
 
