@@ -1,5 +1,5 @@
 
-> 서비스 운영 중 무중단 테이블 변경(Online DDL) 시 MDL(Metadata Lock) 병목을 실제 부하 환경에서 관찰한 실험 — orders 5,000,000건 기준
+> 서비스 운영 중 무중단 테이블 변경(Online DDL) 시 MDL(Metadata Lock) 병목을 실제 부하 환경에서 관찰한 실험 orders 5,000,000건 기준
 
 ---
 
@@ -7,14 +7,19 @@
 
 ### 인프라 구성
 
-| 구성요소 | 사양 | 역할 |
-|---------|------|------|
-| App EC2 | t3.small (2 vCPU, 2GB RAM) | Spring Boot 앱 컨테이너 실행 |
-| k6 EC2 | t3.small (2 vCPU, 2GB RAM) | 부하 발생기 |
-| RDS MySQL | db.t4g.micro (2 vCPU, 1GB RAM), gp3 20GB | 운영 데이터베이스 |
-| MySQL 버전 | 8.4.8 | - |
-| Spring Boot | 3.x, JDK 21 | - |
-| HikariCP | maximum-pool-size: 5, minimum-idle: 2 | 커넥션 풀 |
+| 구성요소        | 사양                                       | 역할                    |
+| ----------- | ---------------------------------------- | --------------------- |
+| App EC2     | t3.small (2 vCPU, 2GB RAM)               | Spring Boot 앱 컨테이너 실행 |
+| k6 EC2      | t3.small (2 vCPU, 2GB RAM)               | 부하 발생기                |
+| RDS MySQL   | db.t4g.micro (2 vCPU, 1GB RAM), gp3 20GB | 운영 데이터베이스             |
+| MySQL 버전    | 8.4.8                                    | -                     |
+| Spring Boot | 3.x, JDK 21                              | -                     |
+| HikariCP    | maximum-pool-size: 5, minimum-idle: 2    | 커넥션 풀                 |
+
+### 커넥션 풀 크기 설정
+
+일반적으로 많이 쓰이는 공식은 HikariCP 권장 공식 `pool size = (CPU 코어 수 × 2) + 유효 디스크 수`이며, 디스크 I/O가 대부분인 DB 작업에서는 단순하게 `pool size = CPU 코어 수 × 2`으로 잡았다. db.t4g.micro은 2 vCPU이므로 커넥션 풀크기를 2 ~ 5로 잡았다. 커넥션 풀 크기를 과도하게 늘릴경우에는 대기하는 스레드가 많아지고 I/O 완료시 CPU 경쟁이 붙고 스레드간에 컨텍스트 스위칭도 늘어남으로 오버헤드가 늘어난다.
+
 
 ### 데이터 규모
 
@@ -22,7 +27,7 @@
 | --------- | ---------------------------------- |
 | customers | 10,000건                            |
 | products  | 1,000건                             |
-| orders    | **5,159,729건**                     |
+| orders    | **5,000,000건**                     |
 | stock     | 1,000건 (stock_quantity: 9,999,999) |
 
 ---
@@ -124,11 +129,11 @@ maxVUs: 500
 ALTER TABLE orders ADD COLUMN payment_method VARCHAR(50) NOT NULL;
 ```
 
-| Phase | active_trx | mdl_pending | waiting | processes | ALTER 소요 |
-|-------|-----------|------------|---------|-----------|-----------|
-| before (60s) | 1~2 | 0 | 2~4 | 9 | - |
-| during | **미포착** | - | - | - | **1초** |
-| after (20s) | 0~2 | 0 | 2~3 | 9 | - |
+| Phase        | active_trx | mdl_pending | waiting | processes | ALTER 소요 |
+| ------------ | ---------- | ----------- | ------- | --------- | -------- |
+| before (60s) | 1~2        | 0           | 2~4     | 9         | -        |
+| during       | **미포착**    | -           | -       | -         | **1초**   |
+| after (20s)  | 0~2        | 0           | 2~3     | 9         | -        |
 
 #### 결과 해석
 
@@ -144,11 +149,11 @@ ALTER TABLE orders ADD COLUMN payment_method VARCHAR(50) NULL DEFAULT 'UNKNOWN';
 ```
 
 
-| Phase | active_trx | mdl_pending | waiting | processes | ALTER 소요 |
-|-------|-----------|------------|---------|-----------|-----------|
-| before (60s) | 1 | 0 | 2~3 | 9 | - |
-| during | **미포착** | - | - | - | **1초** |
-| after (20s) | 1~3 | 0 | 2~3 | 9 | - |
+| Phase        | active_trx | mdl_pending | waiting | processes | ALTER 소요 |
+| ------------ | ---------- | ----------- | ------- | --------- | -------- |
+| before (60s) | 1          | 0           | 2~3     | 9         | -        |
+| during       | **미포착**    | -           | -       | -         | **1초**   |
+| after (20s)  | 1~3        | 0           | 2~3     | 9         | -        |
 
 #### 결과 해석
 
@@ -216,12 +221,12 @@ ALTER TABLE orders DROP COLUMN payment_method;
 
 ### 시나리오별 요약
 
-| 시나리오 | 실제 알고리즘 | 소요시간 | during active_trx | during waiting | 트래픽 영향 |
-|----------|-------------|---------|------------------|----------------|-----------|
-| ADD NOT NULL | INSTANT (자동) | 1초 | 미포착 | 미포착 | **없음** |
-| ADD NULL DEFAULT | INSTANT | 1초 | 미포착 | 미포착 | **없음** |
-| **MODIFY INT→BIGINT** | **COPY** | **94초** | **6** | **8** | **심각** |
-| DROP COLUMN | INSTANT | 1초 | 미포착 | 미포착 | **없음** |
+| 시나리오                  | 실제 알고리즘      | 소요시간    | during active_trx | during waiting | 트래픽 영향 |
+| --------------------- | ------------ | ------- | ----------------- | -------------- | ------ |
+| ADD NOT NULL          | INSTANT (자동) | 1초      | 미포착               | 미포착            | **없음** |
+| ADD NULL DEFAULT      | INSTANT      | 1초      | 미포착               | 미포착            | **없음** |
+| **MODIFY INT→BIGINT** | **COPY**     | **94초** | **6**             | **8**          | **심각** |
+| DROP COLUMN           | INSTANT      | 1초      | 미포착               | 미포착            | **없음** |
 
 ### 데이터 규모별 COPY 알고리즘 소요시간 비교
 
@@ -278,6 +283,28 @@ MDL 흐름:
   - 폴링 간격: 1초
   → mdl_pending이 순간 발생했다가 폴링 전에 해소
   → 간접 지표(active_trx, waiting 급등)로만 확인 가능
+```
+
+#### MDL 관측을 위한 실험 조정
+
+1. **폴링 간격 1초** → MDL 대기 수십 ms 구간 직접 포착 불가
+2. **mdl_pending 항상 0** → 간접 지표(active_trx, waiting)로만 MDL 효과 확인
+3. **connection-timeout 미도달** → 94초 COPY 중 HTTP 500 미발생 (pool 대기 중 완료)
+
+```bash
+# 1. 폴링 간격 단축으로 MDL 직접 관찰
+INTERVAL=0.1  # 100ms
+
+# 2. 장시간 트랜잭션으로 MDL 강제 유발
+mysql -e "BEGIN;
+  SELECT * FROM orders LIMIT 1 FOR UPDATE;
+  SELECT SLEEP(60);
+COMMIT;" &
+# 위 상태에서 ALTER TABLE 실행 → mdl_pending 확실히 관찰 가능
+
+# 3. connection-timeout 단축으로 HTTP 500 재현
+# application-prod.yml: connection-timeout: 5000 (5초)
+# → COPY 94초 중 pool 고갈 시 SQLTimeoutException 발생 확인
 ```
 
 ### `lock_waits`가 0인 이유
@@ -371,29 +398,3 @@ WHERE product_id = 1;
 | ADD NOT NULL (DEFAULT 없음) | INSTANT (자동 선택) | 1초      | 안전         | 직접 실행 가능, 가급적 트래픽 낮은 시간대             |
 
 ---
-
-## 6. 실험 한계 및 개선 방향
-
-### 현재 한계
-
-1. **폴링 간격 1초** → MDL 대기 수십 ms 구간 직접 포착 불가
-2. **mdl_pending 항상 0** → 간접 지표(active_trx, waiting)로만 MDL 효과 확인
-3. **connection-timeout 미도달** → 94초 COPY 중 HTTP 500 미발생 (pool 대기 중 완료)
-
-### 개선 방법
-
-```bash
-# 1. 폴링 간격 단축으로 MDL 직접 관찰
-INTERVAL=0.1  # 100ms
-
-# 2. 장시간 트랜잭션으로 MDL 강제 유발
-mysql -e "BEGIN;
-  SELECT * FROM orders LIMIT 1 FOR UPDATE;
-  SELECT SLEEP(60);
-COMMIT;" &
-# 위 상태에서 ALTER TABLE 실행 → mdl_pending 확실히 관찰 가능
-
-# 3. connection-timeout 단축으로 HTTP 500 재현
-# application-prod.yml: connection-timeout: 5000 (5초)
-# → COPY 94초 중 pool 고갈 시 SQLTimeoutException 발생 확인
-```
