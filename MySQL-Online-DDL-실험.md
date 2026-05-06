@@ -1,248 +1,411 @@
 
-## 1. `ALTER TABLE` 주의 사항 이론 설명 
-
-`ALTER TABLE` 은 유용한 기능이지만, 조심해서 사용해야 한다. 수백만, 수천만 건의 데이터가 들어있는 **거대한 테이블의 구조를 변경하는 작업은 엄청나게 많은 시간과 시스템 자원**을 소모한다. **작업중에는 테이블이 락으로 인해 잠겨서 서비스가 일시적으로 멈출 수도 있다.** 
-
-따라서 실무에서는 사용자가 적은 **새벽 시간**을 이용해 점검 시간에 맞춰 작업하는 것이 일반적이다. **예를들면 주문 테이블에 `ALTER TABLE` 명령을 내린다면 주문이 안될수도있다. 데이터베이스에서 해당 작업을 모두 수행할때까지 외부에서 들어오는 주문 테이블 관련 쿼리를 모두 막아버릴수있기 때문이다.**
-
-**참고로 최신 버전의 MySQL에서는 열을 추가하는 것 정도는 실시간으로 적용해도 크게 문제가 되지는 않는다.** 그래도 대부분의 라이브 변경 작업은 데이터베이스 버전에 맞는 매뉴얼을 확인한 다음에 **어느정도 잠금이 발생하는지, 라이브 상황에 수행할 수 있는지 확인한 다음에 실행하는 것을 권장**한다. **즉, 테스트 후 라이브 서버에 적용한다.**
-
-그러므로 다량의 트래픽이 발생하는 상황에서 `ALTER TABLE`을 적용하면 락이 걸리는지? 서비스 장애가 얼마나 발생하는지? 확인하기 위해서 실험을 수행하였다.
+> 서비스 운영 중 무중단 테이블 변경(Online DDL) 시 MDL(Metadata Lock) 병목을 실제 부하 환경에서 관찰한 실험 orders 5,000,000건 기준
 
 ---
-## 2. 라이브 서버 컬럼 추가 / 삭제 / 타입 변경 실험
 
-[[MySQL Online DDL 실험 보고서 (5M건)]]: 대량의 데이터를 적재하고 다량의 트래픽을 발생 도중에 `ALTER TABLE`로 인한 서비스 장애가 어느정도 발생하는지 관측해본다.
+## 1. 실험 환경 스펙
+
+### 인프라 구성
+
+| 구성요소        | 사양                                       | 역할                    |
+| ----------- | ---------------------------------------- | --------------------- |
+| App EC2     | t3.small (2 vCPU, 2GB RAM)               | Spring Boot 앱 컨테이너 실행 |
+| k6 EC2      | t3.small (2 vCPU, 2GB RAM)               | 부하 발생기                |
+| RDS MySQL   | db.t4g.micro (2 vCPU, 1GB RAM), gp3 20GB | 운영 데이터베이스             |
+| MySQL 버전    | 8.4.8                                    | -                     |
+| Spring Boot | 3.x, JDK 21                              | -                     |
+| HikariCP    | maximum-pool-size: 5, minimum-idle: 2    | 커넥션 풀                 |
+
+### 커넥션 풀 크기 설정
+
+일반적으로 많이 쓰이는 공식은 HikariCP 권장 공식 `pool size = (CPU 코어 수 × 2) + 유효 디스크 수`이며, 디스크 I/O가 대부분인 DB 작업에서는 단순하게 `pool size = CPU 코어 수 × 2`으로 잡았다. db.t4g.micro은 2 vCPU이므로 커넥션 풀크기를 2 ~ 5로 잡았다. 커넥션 풀 크기를 과도하게 늘릴경우에는 대기하는 스레드가 많아지고 I/O 완료시 CPU 경쟁이 붙고 스레드간에 컨텍스트 스위칭도 늘어남으로 오버헤드가 늘어난다. 물론 점직전으로 증가시켜서 테스트해봐야하지만 보수적으로 5까지로 잡았다.
+
+
+### 데이터 규모
+
+| 테이블       | 건수                                 |
+| --------- | ---------------------------------- |
+| customers | 10,000건                            |
+| products  | 1,000건                             |
+| orders    | **5,000,000건**                     |
+
 
 ---
-## 3. ALTER TABLE(DDL) 알고리즘 정리
 
-MySQL의 ALTER TABLE은 작업 종류에 따라 COPY, INPLACE, INSTANT 중 하나의 DDL 알고리즘으로 수행된다. 
+## 2. 통신 플로우
 
-MySQL이 가능한 알고리즘을 자동으로 고른다고한다. 보통 가능한 경우 INSTANT를 먼저 시도하고, 안 되면 INPLACE, 그것도 안 되면 COPY 쪽으로 간다.
+### 실험 스크립트 실행 구조
 
-| SQL                                          | 기본 예상 알고리즘                | 발생 락                                      | DML 영향                              |
-| -------------------------------------------- | ------------------------- | ----------------------------------------- | ----------------------------------- |
-| ADD COLUMN ... NULL DEFAULT 'UNKNOWN'        | 보통 INSTANT                | 짧은 exclusive metadata lock                | 보통 DML(`INSERT, UPDATE, DELETE`) 가능 |
-| ADD COLUMN ... NOT NULL                      | 보통  INSTANT 가능, 조건에 따라 다름 | 짧은 exclusive metadata lock                | 보통 DML 가능, 단 기본값/SQL mode 주의        |
-| MODIFY COLUMN order_id BIGINT AUTO_INCREMENT | COPY 또는 테이블 rebuild 필요    | 긴 metadata lock, 또는 shared/exclusive lock | DML 막힐 가능성 큼                        |
-
-| 알고리즘 구분 | 데이터 복사           | 속도    | DML 동시성 | 운영 위험 |
-| ------- | ---------------- | ----- | ------- | ----- |
-| COPY    | 많음               | 느림    | 낮음      | 큼     |
-| INPLACE | 없거나 일부 재구성       | 중간    | 보통 가능   | 중간    |
-| INSTANT | 없음, metadata만 변경 | 매우 빠름 | 가능      | 낮음    |
-
-### ALGORITHM=INSTANT
-
-#### 컬럼 추가
-
-```mysql
-ALTER TABLE orders ADD COLUMN payment_method VARCHAR(50) NULL DEFAULT 'UNKNOWN', ALGORITHM=INSTANT; -- 명시적으로 알고리즘 설정 가능
+```
+로컬 Mac
+└── scripts/experiment/multi-alter.sh (오케스트레이터)
+    │
+    ├── [1] AWS CLI로 인프라 정보 수집
+    │       App EC2 Instance ID / Private IP
+    │       K6  EC2 Instance ID
+    │       RDS Endpoint (terraform output)
+    │       DB Password (infra/terraform.tfvars)
+    │
+    ├── [2] SSM 포트포워딩 (RDS 접근)
+    │       로컬 localhost:3307
+    │           ↓ AWS SSM 터널
+    │       App EC2 (SSM Agent, IAM Role 보유)
+    │           ↓ VPC 내부 (RDS SG: App EC2만 허용)
+    │       RDS MySQL :3306
+    │
+    ├── [3] SSM send-command (k6 시작)
+    │       로컬 → SSM → K6 EC2
+    │       - script-experiment.js를 base64로 인코딩
+    │       - SSM send-command로 K6 EC2에 전송 및 디코딩
+    │       - nohup k6 run ... &  (백그라운드 실행)
+    │
+    ├── [4] 모니터 루프 (로컬에서 RDS 폴링, 1초 간격)
+    │       mysql -h 127.0.0.1 -P 3307 ...
+    │       ├── information_schema.INNODB_TRX        → active_trx
+    │       ├── performance_schema.data_lock_waits   → lock_waits
+    │       ├── performance_schema.metadata_locks    → mdl_pending
+    │       ├── information_schema.PROCESSLIST       → waiting, processes
+    │       └── → results/*.csv 저장
+    │
+    ├── [5] ALTER TABLE 실행 (로컬 → SSM 터널 → RDS)
+    │       mysql -h 127.0.0.1 -P 3307 -e "ALTER TABLE ..."
+    │
+    └── [6] 정리 (완료 시)
+            SSM send-command → K6 EC2: pkill k6
+            SSM send-command → K6 EC2: cat /tmp/k6-experiment.log
+            결과 로컬 저장
 ```
 
-가장 가벼운 방식이며, 특징은 다음과 같다.
+### k6 트래픽 경로
 
-- 실제 행 데이터를 건드리지 않고 metadata만 바꿈
-- 매우 빠름
-- concurrent DML 가능
-- 단, 실행 순간에 짧은 metadata lock은 필요할 수 있음
-- 모든 ALTER가 지원되는 것은 아님
-
-다만 모든 컬럼 추가는 INSTANT로 되는 건 아니다. 이럴 때는 INPLACE나 COPY가 필요할 수 있고, 그 경우 훨씬 무거워진다.
-* 컬럼을 중간 위치에 추가하는 경우
-* 추가하는 컬럼 정의가 복잡한 경우
-
-#### 컬럼 삭제
-
-```mysql
-ALTER TABLE orders
-DROP COLUMN payment_method, ALGORITHM=INSTANT; -- 명시적으로 알고리즘 설정 가능
+```
+K6 EC2 (k6 run)
+    ↓ VPC 내부 (Private IP 10.0.0.243)
+App EC2 :80 (Docker → Spring Boot)
+    ↓ HikariCP pool=5
+RDS MySQL :3306
 ```
 
-가장 가벼운 방식이며, 특징은 다음과 같다.
-- 실제 모든 행을 즉시 다시 쓰지 않음
-- metadata에서 컬럼을 제거한 것처럼 처리
-- 매우 빠름
-- DML 동시성 가능
-- 짧은 metadata lock은 필요함
-
-
-다만 모든 컬럼 삭제가 INSTANT로 되는 건 아니다. 이럴 때는 INPLACE나 COPY가 필요할 수 있고, 그 경우 훨씬 무거워진다.
-- 삭제하려는 컬럼이 인덱스에 포함되어 있음
-- 외래 키 제약에 사용됨
-
-
-### ALGORITHM=COPY
-
-```mysql
-ALTER TABLE orders MODIFY COLUMN order_id BIGINT AUTO_INCREMENT, ALGORITHM=COPY; -- 명시적으로 알고리즘 설정 가능
-```
-
-가장 무거운 방식이며, 다음 절차로 진행된다.
-
-1. 새 구조의 임시 테이블을 만든다.
-2. 기존 데이터를 새 테이블로 복사한다.
-3. 기존 테이블과 교체한다.
-
-특징은 다음과 같다.
-
-- 테이블 데이터가 많으면 오래 걸림
-- 추가 디스크 공간이 많이 필요함
-- 보통 concurrent DML, 즉 동시에 INSERT/UPDATE/DELETE가 어렵거나 막힘
-- 운영 중 실행하기 가장 부담 큼
-
-수백만 ~ 수천만 데이터가 적재된 orders 테이블에서 `INT` -> `BIGINT` 변경은 상황에 따라 테이블 재구성이 필요해서 매우 무거운 작업이 될 수 있다.
+> k6 EC2와 App EC2는 동일 VPC 내부에 위치하므로 Private IP로 통신 (인터넷 게이트웨이 미경유, 비용 절감)
 
 ---
-## 4.  `ALTER TABLE` 컬럼 추가/삭제 전략 생각해보기 
 
+## 3. 부하 테스트 설정
 
-다음과 같이 컬럼 추가나 삭제에 큰 비용이 드는 특이사항이 아니라면 `INSTANT` DDL 알고리즘이 적용되기 때문에 트래픽 낮은 시간에 적용하면 문제가 발생하지는 않을것이다.
-* 추가하거나 삭제하려는 컬럼이 인덱스에 포함되어 있음
-- 외래 키 제약에 사용됨
-- 컬럼 정의가 복잡한 경우
+**파일:** `loadtest/script-experiment.js`
 
-MySQL은 `NOT NULL` 컬럼 추가 시 기존 행에 타입별 암묵적 기본값을 자동으로 채운다.
-
-```mysql
-ALTER TABLE orders
-ADD COLUMN payment_method VARCHAR(50) NOT NULL;
-
-0 row(s) afected Records: 0  Duplicates: 0  Warnings: 0
+```javascript
+executor: 'constant-arrival-rate'
+rate: 200          // 초당 200 요청 (고정)
+timeUnit: '1s'
+duration: '15m'
+preAllocatedVUs: 100
+maxVUs: 500
 ```
 
-| 타입       | 암묵적 기본값             |
-| -------- | ------------------- |
-| VARCHAR  | '' (빈 문자열)          |
-| INT      | 0                   |
-| DATETIME | 0000-00-00 00:00:00 |
-### 1. 컬럼을 NULL 허용으로 추가 or 기본값으로 초기화
-
-하지만 빈 문자열이나 0이 **비즈니스적으로 유효한 값이 아니라면 문제가 발생**한다.  위의 예시에서 `grade` 빈 문자열을 유효한 값이 아니면 `NULL` 값이어야한다. 따라서 `NULL`값을 허용하게끔 컬럼을 추가한다.
-```mysql
-ALTER TABLE customers
-ADD COLUMN payment_method VARCHAR(50) NULL; -- NULL 생략 가능
-
-ALTER TABLE customers
-ADD COLUMN payment_method VARCHAR(50) NULL DEFAULT 'UNKNOWN';
-```
-
-### 2. 기존 데이터 업데이트
-
-컬럼을 NULL 허용으로 추가했을시, 비지니스에서 유효한 값을 채울수 있다면 트래픽이 적은시간대에 데이터를 업데이트한다.
-```mysql
-UPDATE orders
-SET payment_method = 'UNKNOWN'
-WHERE payment_method IS NULL;
-```
-
-### 3. 애플리케이션에서 해당 컬럼 값을 저장하도록 배포 
-
-만일, 전화번호 phone 같은 컬럼이 추가되었다면 사용자에게 컬럼 값을 받으므로 애플리케이션에서 해당 값을 저장하도록 배포한다.
-
-### 4. 나중에 NOT NULL 제약 추가
-
-`NULL` 값이 오면 안되는 컬럼의 경우에는 트래픽이 적을때 제약 추가한다.
- ```mysql
- ALTER TABLE customers MODIFY COLUMN phone VARCHAR(20) NOT NULL;
- ```
+**실제 결과:**
+- 목표 200 req/s → **200 req/s 정확히 달성**
+- 실사용 VU: **1~3개** (응답이 빠르므로 VU 재사용 효율 높음)
+- API: `POST /api/orders` (customerId: 1~10000 랜덤, productId: 1~1000 랜덤)
 
 ---
-## 5. 운영시 컬럼 타입 변경은 어떻게 수행하여야할까?
 
-운영에서 컬럼 타입 변경은 보통 **직접 `MODIFY COLUMN` 한 번으로 처리하지 않는 것이 안전하다.** 특히 큰 테이블, 트래픽이 있는 테이블, PK/FK 컬럼이면 더 조심해야 한다.
+## 4. 시나리오 및 결과
 
-예를 들어 아래 SQL은 위험한 편이다.
+### 모니터링 지표 설명
 
-```sql
-ALTER TABLE orders
-MODIFY COLUMN order_id BIGINT AUTO_INCREMENT;
-```
+| 컬럼               | 출처                        | 의미                     |
+| ---------------- | ------------------------- | ---------------------- |
+| active_trx       | INNODB_TRX                | 현재 진행 중인 InnoDB 트랜잭션 수 |
+| lock_waits       | data_lock_waits           | InnoDB 행 레벨 락 대기 수     |
+| mdl_pending      | metadata_locks            | MDL 대기 중인 세션 수         |
+| waiting_sessions | PROCESSLIST (STATE != '') | 실행 대기 중인 세션 수          |
+| total_processes  | PROCESSLIST               | 전체 MySQL 커넥션 수         |
+| max_wait_secs    | INNODB_TRX                | 가장 오래된 트랜잭션 대기 시간      |
 
-이 작업은 테이블 rebuild가 필요할 수 있고, 오래 걸리는 metadata lock이나 DML blocking이 발생할 수 있다.
+* Metadata Lock (MDL)
+	- 테이블 구조 를 보호
+	- DDL(ALTER, DROP)과 DML(SELECT, INSERT, UPDATE) 간 충돌 방지
+	- 트랜잭션이 테이블에 접근하는 순간 자동 획득, 트랜잭션 종료 시 해제
 
-운영에서는 보통 **expand → backfill → dual write/read switch → contract** 방식으로 진행한다.
 
-### 1. 새 컬럼을 추가한다.
+* Row Lock (행 레벨 락)
+	- 특정 행의 데이터 를 보호
+	- DML끼리 같은 행을 동시에 수정하려 할 때 충돌
+	- InnoDB의 인덱스 레코드에 걸림
 
-```sql
-ALTER TABLE orders
-ADD COLUMN order_id_bigint BIGINT NULL,
-ALGORITHM=INSTANT;
-```
-
-### 2. 기존 값을 조금씩 복사한다.
-
-```sql
-UPDATE orders
-SET order_id_bigint = order_id
-WHERE order_id_bigint IS NULL
-LIMIT 1000;
-```
-
-이 작업을 배치로 반복한다. 한 번에 전체 데이터를 업데이트하면 락, undo log, replication lag가 커질 수 있다.
-
-### 3. 애플리케이션을 수정해서 새 컬럼에도 같이 쓰도록 한다.
-
-예를 들어 새 주문을 만들 때 기존 `order_id`뿐 아니라 `order_id_bigint`도 채우게 한다. 이 단계가 **dual write**이다.
-
-### 4. 데이터를 검증한다.
+### 시나리오 01: ADD COLUMN NOT NULL (DEFAULT 없음)
 
 ```sql
-SELECT COUNT(*)
-FROM orders
-WHERE order_id_bigint IS NULL;
+ALTER TABLE orders ADD COLUMN payment_method VARCHAR(50) NOT NULL;
 ```
+
+| Phase        | active_trx | mdl_pending | waiting | processes | ALTER 소요 |
+| ------------ | ---------- | ----------- | ------- | --------- | -------- |
+| before (60s) | 1~2        | 0           | 2~4     | 9         | -        |
+| during       | **미포착**    | -           | -       | -         | **1초**   |
+| after (20s)  | 0~2        | 0           | 2~3     | 9         | -        |
+
+#### 결과 해석
+
+- 5M건에서도 1초 완료 → MySQL 8.4가 COPY 대신 **INSTANT으로 자동 선택**
+- MySQL 8.0.29+에서 `NOT NULL` 컬럼도 조건에 따라 INSTANT 처리 가능
+- 트래픽 영향 없음
+
+
+### 시나리오 02: ADD COLUMN NULL DEFAULT 'UNKNOWN'
 
 ```sql
-SELECT COUNT(*)
-FROM orders
-WHERE order_id_bigint <> order_id;
+ALTER TABLE orders ADD COLUMN payment_method VARCHAR(50) NULL DEFAULT 'UNKNOWN';
 ```
 
-### 5. 읽기 기준을 새 컬럼으로 전환한다.
 
-애플리케이션 코드에서 `order_id` 대신 `order_id_bigint`를 사용하도록 변경한다.
+| Phase        | active_trx | mdl_pending | waiting | processes | ALTER 소요 |
+| ------------ | ---------- | ----------- | ------- | --------- | -------- |
+| before (60s) | 1          | 0           | 2~3     | 9         | -        |
+| during       | **미포착**    | -           | -       | -         | **1초**   |
+| after (20s)  | 1~3        | 0           | 2~3     | 9         | -        |
 
-### 6. 제약조건과 인덱스를 새 컬럼에 추가한다.
+#### 결과 해석
+
+- INSTANT 알고리즘 → 메타데이터만 변경 (수 ms)
+- 5M건에서도 물리적 테이블 변경 없음
+- 트래픽에 영향 없음, processes 변화 없음
+
+
+### 시나리오 03: MODIFY COLUMN order_id INT → BIGINT 
 
 ```sql
-ALTER TABLE orders
-ADD INDEX idx_orders_order_id_bigint (order_id_bigint),
-ALGORITHM=INPLACE,
-LOCK=NONE;
+ALTER TABLE orders MODIFY COLUMN order_id BIGINT AUTO_INCREMENT;
 ```
 
-### 7. 충분히 안정화한 뒤 기존 컬럼을 제거하거나 이름을 변경한다.
+
+| Phase        | active_trx | mdl_pending | waiting | processes | ALTER 소요 |
+| ------------ | ---------- | ----------- | ------- | --------- | -------- |
+| before (60s) | 1~2        | 0           | 2~4     | 9         | -        |
+| **during**   | **6**      | **0**       | **8**   | **10**    | **94초**  |
+| after 직후     | 3          | 0           | **7**   | 9         | -        |
+| after (안정)   | 1~2        | 0           | 2~3     | 9         | -        |
+
+#### during 구간 타임라인
+
+```
+02:27:30  ALTER 시작
+          processes: 9 → 10  (ALTER 전용 세션 +1)
+          active_trx: 1 → 6  (INSERT 트랜잭션이 MDL로 commit 대기)
+          waiting:    2 → 8  (HikariCP 커넥션 대부분 MDL 대기)
+          ...94초간 동일 상태 유지 (41개 샘플 포착)...
+02:29:03  ALTER 완료
+02:29:04  waiting: 7 (스파이크) → 대기 중이던 INSERT 일시 처리
+02:29:07  waiting: 2 (정상 복귀)
+```
+
+#### 결과 해석
+
+- `processes=10` (+1): ALTER TABLE 전용 커넥션 추가
+- `active_trx=6`: k6 INSERT 트랜잭션이 MDL 해제를 기다리며 누적
+- `waiting=8`: HikariCP pool=5 중 대부분이 MDL 대기 상태 → 사실상 pool 전체 점유
+- `after waiting=7 스파이크`: ALTER 완료로 MDL 해제 → 94초간 쌓인 요청 한꺼번에 처리 (thundering herd)
+- **pool=5 기준 connection-timeout(30s)이 도래하면 SQLTimeoutException → HTTP 500 발생**
+
+
+### 시나리오 04: DROP COLUMN payment_method
 
 ```sql
-ALTER TABLE orders
-DROP COLUMN order_id;
+ALTER TABLE orders DROP COLUMN payment_method;
 ```
 
-다만 `order_id`가 **Primary Key + AUTO_INCREMENT**라면 훨씬 까다롭다. 이 경우는 단순히 새 컬럼 추가만으로 끝나지 않고 다음 내용을 함께 고려해야 한다.
+| Phase | active_trx | mdl_pending | waiting | processes | ALTER 소요 |
+|-------|-----------|------------|---------|-----------|-----------|
+| before (60s) | 1~2 | 0 | 2~4 | 9 | - |
+| during | **미포착** | - | - | - | **1초** |
+| after (20s) | 0~2 | 0 | 2~4 | 9 | - |
 
-- PK 변경
-- FK 참조 변경
-- 애플리케이션 참조 변경
-- 인덱스 재구성
-- 배포 순서
-- 롤백 전략
+#### 결과 해석
 
-이런 경우 실무에서는 보통 아래 방법 중 하나를 사용한다.
+- DROP COLUMN은 INSTANT 알고리즘 → 5M건에서도 1초 완료
+- 트래픽 영향 없음
 
-- `pt-online-schema-change`
-- `gh-ost`
-- MySQL Online DDL 가능 여부 검토
-- replica에서 변경 후 승격
-- 신규 테이블 생성 후 점진적 마이그레이션
-- 서비스 점검 시간에 변경
+---
 
-특히 `INT -> BIGINT` PK 확장은 흔한 운영 이슈다. 큰 테이블에서는 `gh-ost`나 `pt-online-schema-change` 같은 온라인 스키마 변경 도구를 많이 사용한다.
+## 5. 종합 분석
 
-결론은 다음과 같다.
+### 시나리오별 요약
 
-> 운영 중 컬럼 타입 변경은 직접 `ALTER MODIFY`로 처리하지 않고, 새 컬럼 추가 → 배치 백필 → 애플리케이션 전환 → 검증 → 기존 컬럼 정리 순서로 나누어 수행하는 것이 안전하다.
+| 시나리오                  | 실제 알고리즘      | 소요시간    | during active_trx | during waiting | 트래픽 영향 |
+| --------------------- | ------------ | ------- | ----------------- | -------------- | ------ |
+| ADD NOT NULL          | INSTANT (자동) | 1초      | 미포착               | 미포착            | **없음** |
+| ADD NULL DEFAULT      | INSTANT      | 1초      | 미포착               | 미포착            | **없음** |
+| **MODIFY INT→BIGINT** | **COPY**     | **94초** | **6**             | **8**          | **심각** |
+| DROP COLUMN           | INSTANT      | 1초      | 미포착               | 미포착            | **없음** |
 
-작은 테이블이거나 점검 시간이 확보되어 있으면 단순 `ALTER`도 가능하다. 하지만 주문 테이블 같은 핵심 테이블은 단계를 나누어 진행하는 쪽이 훨씬 안전하다.
+### 데이터 규모별 COPY 알고리즘 소요시간 비교
+
+| 데이터 규모 | 환경 | ALTER 소요 | during 샘플 수 |
+|-----------|------|-----------|--------------|
+| 159,500건 | 로컬 Docker | 1초 | 1개 |
+| 159,500건 | RDS gp3 | 3초 | 1개 |
+| **5,159,729건** | **RDS gp3** | **94초** | **41개** |
+
+### processes 해석
+
+```
+평시 total_processes = 9
+├── HikariCP pool: 5개 (Sleep 상태, 유휴 대기)
+├── 모니터 스크립트 CLI: ~4개 (각 쿼리마다 새 연결)
+└── 앱 처리 중인 연결: pool에서 재사용
+
+ALTER 실행 시 total_processes = 10
+└── ALTER TABLE 전용 세션 +1
+```
+
+### COPY 알고리즘 중 커넥션 풀 상태
+
+```
+k6 200 req/s → App EC2 → HikariCP pool=5 → RDS
+
+ALTER TABLE COPY 94초 실행 구간:
+  ├── 커넥션 1: INSERT commit 대기 (MDL 대기)
+  ├── 커넥션 2: INSERT commit 대기 (MDL 대기)
+  ├── 커넥션 3: INSERT commit 대기 (MDL 대기)
+  ├── 커넥션 4: INSERT commit 대기 (MDL 대기)
+  └── 커넥션 5: INSERT commit 대기 (MDL 대기)
+
+  → pool=5 전체 점유
+  → 신규 요청은 connection-timeout(30초) 대기
+  → 30초 초과 시 SQLTimeoutException → HTTP 500
+```
+
+### MDL 관찰이 어려운 이유
+
+```
+MDL 흐름:
+  ALTER TABLE 시작
+      → Exclusive MDL 획득 시도
+      → 진행 중인 트랜잭션 완료 대기 (수 ms)
+      → Exclusive MDL 획득
+      → COPY 작업 (94초)
+      → MDL 해제
+      → 대기 중인 DML 재개
+
+문제:
+  - Spring Boot 트랜잭션: INSERT 1건 = 수 ms 완료
+  - MDL 대기 구간: 수십 ms 이내
+  - 폴링 간격: 1초
+  → mdl_pending이 순간 발생했다가 폴링 전에 해소
+  → 간접 지표(active_trx, waiting 급등)로만 확인 가능
+```
+
+#### MDL 관측을 위한 실험 조정
+
+1. **폴링 간격 1초** → MDL 대기 수십 ms 구간 직접 포착 불가
+2. **mdl_pending 항상 0** → 간접 지표(active_trx, waiting)로만 MDL 효과 확인
+3. **connection-timeout 미도달** → 94초 COPY 중 HTTP 500 미발생 (pool 대기 중 완료)
+
+```bash
+# 1. 폴링 간격 단축으로 MDL 직접 관찰
+INTERVAL=0.1  # 100ms
+
+# 2. 장시간 트랜잭션으로 MDL 강제 유발
+mysql -e "BEGIN;
+  SELECT * FROM orders LIMIT 1 FOR UPDATE;
+  SELECT SLEEP(60);
+COMMIT;" &
+# 위 상태에서 ALTER TABLE 실행 → mdl_pending 확실히 관찰 가능
+
+# 3. connection-timeout 단축으로 HTTP 500 재현
+# application-prod.yml: connection-timeout: 5000 (5초)
+# → COPY 94초 중 pool 고갈 시 SQLTimeoutException 발생 확인
+```
+
+### `lock_waits`가 0인 이유
+
+실험 워크로드가 `POST /api/orders`, 즉 `INSERT` 단일 오퍼레이션이었기 때문에 `lock_waits`는 0이었다.
+
+이유는 크게 두 가지다.
+
+#### 1. `INSERT`는 행 레벨 충돌이 없다
+
+`data_lock_waits`는 서로 다른 트랜잭션이 같은 행을 두고 경쟁할 때 발생한다.
+
+예를 들면 다음과 같은 상황이다.
+
+```sql
+UPDATE products
+SET stock_quantity = stock_quantity - 1
+WHERE product_id = 1;
+```
+
+여러 트랜잭션이 동시에 같은 `product_id = 1` 행을 수정하면 행 레벨 락 충돌이 발생할 수 있다.
+
+하지만 이번 실험의 요청은 주문 생성이었다.
+
+```sql
+INSERT INTO orders (...)
+VALUES (...);
+```
+
+각 `INSERT`는 새로운 행을 생성한다. 따라서 기존 행을 두고 다른 트랜잭션과 경쟁하지 않는다.
+
+결과적으로 InnoDB 행 레벨 락 충돌은 발생하지 않았다.
+
+#### 2. `ALTER` 중 대기는 MDL 대기다
+
+`ALTER TABLE ... ALGORITHM=COPY` 실행 중에는 테이블 구조 변경을 위해 Metadata Lock, 즉 MDL이 사용된다.
+
+흐름은 다음과 같다.
+
+```text
+ALTER TABLE COPY 실행
+  → Exclusive MDL 보유
+  → 새 INSERT 트랜잭션들이 MDL 해제 대기
+  → waiting_sessions = 8
+  → data_lock_waits = 0
+```
+
+즉, 대기는 발생했다.  
+하지만 그 대기는 **행 레벨 락 대기**가 아니라 **Metadata Lock 대기**였다.
+
+따라서 `waiting_sessions`는 증가했지만, `data_lock_waits` 기반의 `lock_waits`는 0으로 나타났다.
+
+| 지표 | 출처 | 의미 |
+|---|---|---|
+| `waiting_sessions` | `PROCESSLIST` | MDL 대기를 포함한 모든 대기 상태 |
+| `lock_waits` | `data_lock_waits` | InnoDB 행 레벨 락 충돌만 |
+
+---
+
+## 정리
+
+이번 실험에서는 `ALTER TABLE COPY` 때문에 요청들이 대기했다.  
+하지만 대기 원인은 행 레벨 락이 아니라 Metadata Lock이었다.
+
+그래서 결과는 다음과 같이 해석해야 한다.
+
+```text
+waiting_sessions 증가 = MDL 대기 발생
+lock_waits = 0       = 행 레벨 락 충돌 없음
+```
+
+`lock_waits`를 발생시키려면 여러 트랜잭션이 동일 row를 `UPDATE` 또는 `DELETE`하는 시나리오가 필요하다.
+
+예를 들어 재고 차감 경쟁 시나리오가 적합하다.
+
+```sql
+UPDATE products
+SET stock_quantity = stock_quantity - 1
+WHERE product_id = 1;
+```
+
+
+### Online DDL 안전 가이드
+
+| 작업                        | 알고리즘            | 소요(5M건) | 운영 중 안전 여부 | 권장 방법                                |
+| ------------------------- | --------------- | ------- | ---------- | ------------------------------------ |
+| ADD COLUMN NULL DEFAULT   | INSTANT         | 1초      | **안전**     | 직접 실행 가능, 가급적 트래픽 낮은 시간대             |
+| DROP COLUMN               | INSTANT         | 1초      | **안전**     | 직접 실행 가능, 가급적 트래픽 낮은 시간대             |
+| ADD INDEX                 | INPLACE         | 수십 초    | 주의         | 트래픽 낮은 시간대                           |
+| MODIFY 타입 변경              | **COPY**        | **94초** | **위험**     | pt-online-schema-change 또는 gh-ost 권장 |
+| ADD NOT NULL (DEFAULT 없음) | INSTANT (자동 선택) | 1초      | 안전         | 직접 실행 가능, 가급적 트래픽 낮은 시간대             |
+
+---
