@@ -1,0 +1,324 @@
+## 동시성 제어 (Concurrency Control)
+
+**시나리오**: A는 50000원 B는 20000원이 있다. A가 B에게 1만원을 이체하는 트랜잭션(T1)을 실행 중이다.`UPDATE`로 A의 잔고는 4만원으로 바뀌었지만, 아직 `COMMIT` 은 하지 않아 B의 잔고는 2만원인 '중간 상태'다.
+
+```mermaid
+sequenceDiagram
+
+participant T1 as 트랜잭션 1 (이체)
+
+participant DB as DB Server
+
+participant T2 as 트랜잭션 2 (총잔고 계산)
+
+Note over T1,T2: ❌ 격리성 없음 (READ UNCOMMITTED, Dirty Read 발생)
+
+T1->>DB: BEGIN TRANSACTION
+
+T2->>DB: BEGIN TRANSACTION
+
+Note over DB: 초기 상태 A = 50000, B = 20000
+
+T1->>DB: UPDATE accounts SET balance = 40000<br/>WHERE account_id = 'A'
+
+Note over DB: 🔒 A 행에 배타락(X Lock) 획득<br/>다른 트랜잭션 UPDATE 불가
+
+DB-->>T1: A 잔고 50000 → 40000 변경 (미커밋)
+
+Note over T1: 아직 B에 입금 전<br/>COMMIT 안된 중간 상태
+
+T2->>DB: SELECT SUM(balance) FROM accounts
+
+Note over DB: READ UNCOMMITTED → 스냅샷 없이<br/>최신 버전(미커밋 포함) 그대로 읽음
+
+DB-->>T2: A = 40000 (미커밋), B = 20000<br/>총잔고 = 60000 반환
+
+Note over T2: 실제 확정 총잔고는 70000 이지만<br/>60000 이라는 잘못된 결과 → Dirty Read 발생
+
+T1->>DB: UPDATE accounts SET balance = 30000<br/>WHERE account_id = 'B'
+
+Note over DB: 🔒 B 행에 배타락(X Lock) 획득
+
+T1->>DB: COMMIT
+
+Note over DB: 🔓 A, B 행 배타락 해제
+
+DB-->>T1: A = 40000, B = 30000 확정
+
+Note over T1,T2: ✅ 격리성 있음 (READ COMMITTED)
+
+T1->>DB: BEGIN TRANSACTION
+
+T2->>DB: BEGIN TRANSACTION
+
+Note over DB: 초기 상태 A = 50000, B = 20000
+
+T1->>DB: UPDATE accounts SET balance = 40000<br/>WHERE account_id = 'A'
+
+Note over DB: 🔒 A 행에 배타락(X Lock) 획득<br/>다른 트랜잭션 UPDATE 불가
+
+DB-->>T1: A 잔고 50000 → 40000 변경 (미커밋)
+
+Note over T1: 아직 B에 입금 전<br/>COMMIT 안된 중간 상태
+
+T2->>DB: SELECT SUM(balance) FROM accounts
+
+Note over DB: 일반 SELECT는 락을 보지 않음<br/>스냅샷(Read View) 기준으로 T1의 변경이 보이는지 판단<br/>T1은 아직 COMMIT 전이므로 현재 버전은 보이지 않음<br/>Undo Log에서 커밋된 이전 버전 A = 50000 재구성 후 반환
+
+DB-->>T2: A = 50000 (커밋 전 원본), B = 20000<br/>총잔고 = 70000 반환
+
+Note over T2: 스냅샷에 보이는 커밋된 버전을 읽음<br/>정확한 총잔고 70000 → Dirty Read 없음
+
+T1->>DB: UPDATE accounts SET balance = 30000<br/>WHERE account_id = 'B'
+
+Note over DB: 🔒 B 행에 배타락(X Lock) 획득
+
+T1->>DB: COMMIT
+
+Note over DB: 🔓 A, B 행 배타락 해제
+
+DB-->>T1: A = 40000, B = 30000 확정
+```
+
+
+### 동시성 제어를 위한 Lock과 MVCC 
+
+MySQL InnoDB 동시성 제어는 Lock과 MVCC를 사용한다.
+
+### Lock / MVCC 적용 쿼리 예시
+
+```mysql
+// 락 없는 읽기 (MVCC): 스냅샷 데이터 반환
+SELECT balance FROM accounts WHERE account_id = 'A';
+
+// 락 있는 읽기: 현재 최신 데이터 반환
+SELECT balance FROM accounts WHERE account_id = 'A' FOR SHARE;  // 공유락
+SELECT balance FROM accounts WHERE account_id = 'A' FOR UPDATE; // 배타락
+```
+
+* 일반 `SELECT`는 Lock없이 MVCC 스냅샷에서 읽는 **consistent (nonlocking) read**를 수행한다. 
+* 반면, `SELECT ... FOR UPDATE` / `FOR SHARE` 같은 **locking read**는 스냅샷을 우회해 가장 최근 커밋된 버전을 읽고 락을 획득한다.
+
+
+---
+## Lock
+
+| 락 종류 | 영문                      | 획득 시점                        | 다른 트랜잭션 읽기 | 다른 트랜잭션 쓰기 |
+| ---- | ----------------------- | ---------------------------- | ---------- | ---------- |
+| 공유락  | Shared Lock (S Lock)    | `SELECT FOR SHARE`           | ✅ 가능       | ❌ 불가       |
+| 배타락  | Exclusive Lock (X Lock) | `UPDATE`, `DELETE`, `INSERT` | ❌ 불가       | ❌ 불가       |
+* 공유락(Shared Lock): 한 트랜잭션이 데이터를 읽는 동안 다른 트랜잭션이 쓰지 못하도록 차단하는 락
+* 베타락(Exclusive Lock): 한 트랜잭션이 데이터를 쓰기하는 동안 다른 트랜잭션이 읽거나 쓰지 못하도록 차단하는 락
+
+이렇게 Lock 방식은 아래처럼 읽기와 쓰기가 끊임없이 서로를 기다리다가 동시성이 급격히 떨어진다. 
+
+---
+## MVCC (Multi-Version Concurrency Control)
+
+**MVCC는 데이터를 덮어쓰지 않고 변경 이전 버전을 Undo Log에 남겨둔다. 그러면 읽는 쪽은 락(Lock)을 걸 필요 없이, 자기 스냅샷 시점에 맞는 버전을 Undo Log에서 꺼내 읽으면 된다.** 
+
+**이를 통해 읽기와 쓰기가 서로 덜 막히게 해서 동시성을 높일수있다.**
+* 같은 행에 대해 읽기 트랜잭션이 열려 있어도, 다른 트랜잭션이 그 행을 쓸 수 있다.
+* 같은 행에 대해 쓰기 트랜잭션이 열려 있어도, 다른 트랜잭션이 그 행을 읽을 수 있다.
+
+| MVCC 이점   | 시퀀스 다이어그램이 보여주는 핵심        |
+| --------- | ------------------------- |
+| 1. 동시성 향상 | 읽기가 락을 안 잡아 쓰기와 동시에 진행    |
+| 2. 일관된 읽기 | 스냅샷 기준으로 커밋된 데이터만 가시성     |
+| 3. 롤백 지원  | 읽기용 Undo Log를 롤백에도 재사용    |
+| 4. 데드락 감소 | 읽기가 락 경쟁에서 빠져 순환 대기 고리 차단 |
+### 1. 동시성 향상: 읽기와 쓰기가 서로를 차단하지 않음
+
+읽기가 락을 잡지 않아, 쓰기와 읽기간에 동시에 진행되어도 둘 다 대기하지 않는다.
+
+#### 동일 행 쓰기 중 읽기 가능
+
+```mermaid
+
+sequenceDiagram
+
+participant T1 as 트랜잭션 1 (쓰기, 먼저 시작)
+
+participant DB as DB Server
+
+participant T2 as 트랜잭션 2 (읽기, 나중에 옴)
+
+Note over DB: 초기 A = 50000 (DB_TRX_ID = T0, 커밋됨)
+
+T1->>DB: BEGIN
+
+T1->>DB: UPDATE accounts SET balance=40000 WHERE id='A'
+
+Note over DB: 🔒 A 행에 X락 획득<br/>최신=40000(T1), 이전 50000은 Undo Log에
+
+DB-->>T1: 변경 완료 (미커밋, 락 계속 보유)
+
+T2->>DB: BEGIN
+
+T2->>DB: SELECT balance WHERE id='A'
+
+Note over DB: 일반 SELECT → X락 보지도 않음<br/>스냅샷 기준 T1 미커밋 → 최신 비가시<br/>Undo Log에서 이전 버전 복원
+
+DB-->>T2: 50000 반환 (대기 없음!)
+
+Note over T1,T2: ✅ T1은 X락 쥔 채 작업 계속, T2는 막힘 없이 읽음<br/>= 쓰기가 열려 있어도 읽기 가능
+
+T1->>DB: COMMIT
+
+Note over DB: 🔓 X락 해제, A=40000 확정
+
+```
+
+
+#### 동일 행 읽기 중 쓰기 가능
+
+```mermaid
+sequenceDiagram
+
+participant T1 as 트랜잭션 1 (읽기, 먼저 시작)
+
+participant DB as DB Server
+
+participant T2 as 트랜잭션 2 (쓰기, 나중에 옴)
+
+Note over DB: 초기 A = 50000 (DB_TRX_ID = T0, 커밋됨)
+
+T1->>DB: BEGIN
+
+T1->>DB: SELECT balance WHERE id='A'
+
+Note over DB: 일반 SELECT → 락 안 잡음<br/>스냅샷 확보, 50000 읽음
+
+DB-->>T1: 50000 반환
+
+Note over T1: 트랜잭션 계속 열려 있음<br/>(락 보유 없음)
+
+T2->>DB: BEGIN
+
+T2->>DB: UPDATE accounts SET balance=40000 WHERE id='A'
+
+Note over DB: A 행에 X락 요청<br/>→ 걸린 락 없음 (T1이 안 잡았으니까)
+
+DB-->>T2: 🔒 X락 즉시 획득, 40000 변경 (대기 없음!)
+
+Note over T1,T2: ✅ T1은 계속 읽기 상태, T2는 막힘 없이 씀<br/>= 읽기가 열려 있어도 쓰기 가능
+
+T2->>DB: COMMIT
+
+Note over DB: 🔓 X락 해제, A=40000 확정
+```
+
+### 2. 일관된 읽기(consistent read) 보장: 자기 스냅샷 시점의 데이터를 봄
+
+다른 트랜잭션이 동시에 데이터를 바꿔도, 각 트랜잭션은 자기 스냅샷 기준의 일관된 시점 데이터를 본다.
+
+#### Dirty Read 방지
+
+T2가 미커밋 변경(40000)을 읽지 않고, 커밋된 값(50000)을 본다.
+
+
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1 (읽기)
+    participant DB as DB Server
+    participant T2 as 트랜잭션 2 (쓰기)
+    Note over DB: 초기 A = 50000 (커밋됨)
+    T1->>DB: BEGIN
+    T2->>DB: BEGIN
+    T2->>DB: UPDATE A = 40000 (미커밋)
+    Note over DB: 🔒 X락, 이전 50000은 Undo Log에
+    T1->>DB: SELECT A (일반)
+    Note over DB: 스냅샷 기준 T2 미커밋 → 40000 비가시<br/>Undo Log에서 커밋된 50000 복원
+    DB-->>T1: 50000 반환
+    Note over T1: ✅ 미커밋 값(40000) 안 봄 = Dirty Read 방지
+    T2->>DB: ROLLBACK
+    Note over DB: A = 50000 (만약 T1이 40000 봤다면 유령 값이 됐을 것)
+```
+
+
+#### Non-Repeatable Read 방지
+
+T1이 같은 행을 두 번 읽는 사이 T2가 바꾸고 커밋해도, T1은 첫 스냅샷 기준 같은 값을 본다.
+
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1 (읽기, RR)
+    participant DB as DB Server
+    participant T2 as 트랜잭션 2 (쓰기)
+    Note over DB: 초기 A = 50000
+    T1->>DB: BEGIN
+    T1->>DB: SELECT A (첫 스냅샷 고정)
+    DB-->>T1: 50000
+    T2->>DB: UPDATE A = 40000
+    T2->>DB: COMMIT
+    Note over DB: A = 40000 확정
+    T1->>DB: SELECT A (같은 트랜잭션 내 재조회)
+    Note over DB: 첫 스냅샷 기준 → 40000 비가시
+    DB-->>T1: 50000 (처음과 동일)
+    Note over T1: ✅ 두 번 읽어도 같은 값 = Non-Repeatable Read 방지
+    T1->>DB: COMMIT
+```
+
+
+### 3. 롤백 지원: Undo Log가 읽기 일관성과 복원에도 쓰임
+
+A가 B에게 1만원 이체 중, B 입금 단계에서 오류가 나 트랜잭션 전체를 되돌리기위해 이전 버전(Undo Log)로 A와 B 모두 원래 값으로 복원한다.
+
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1 (이체)
+    participant DB as DB Server
+    participant U as Undo Log
+    Note over DB: 초기 A = 50000, B = 20000
+    T1->>DB: BEGIN
+    T1->>DB: UPDATE A = 40000 (출금)
+    DB->>U: A 이전 버전 50000 보관
+    T1->>DB: UPDATE B = ... (입금 시도)
+    Note over DB,T1: ❌ 오류 발생 (제약 위반/장애 등)
+    T1->>DB: ROLLBACK
+    U->>DB: A를 50000으로 복원
+    Note over DB: ✅ A = 50000, B = 20000 (이체 전으로 원복)
+    Note over U: 읽기 일관성에 쓰던 Undo Log가 롤백 복원에도 그대로 사용됨
+```
+
+### 4. 데드락 감소: 읽기가 락 경쟁에서 빠짐
+
+락 기반에서는 읽기끼리도 X락을 기다리며 순환 대기(교착)가 생기지만, MVCC에서는 읽기가 락을 안 잡아 그 고리가 끊긴다.
+
+#### Lock만 사용 시: 데드락 발생
+
+읽기마저 락을 기다리다 서로 맞물려 교착 상태에 빠진다.
+
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1
+    participant DB as DB Server
+    participant T2 as 트랜잭션 2
+    T1->>DB: UPDATE A
+    Note over DB: 🔒 A 락 획득
+    T2->>DB: SELECT A
+    Note over DB: ⏳ A 락 대기 (읽기도 락 필요)
+    T2->>DB: UPDATE B
+    Note over DB: 🔒 B 락 획득
+    T1->>DB: SELECT B
+    Note over DB: ⏳ B 락 대기
+    Note over T1,T2: ❌ T1은 B를, T2는 A를 기다림 → 데드락
+```
+
+#### MVCC 사용 시: 데드락 없음
+
+읽기가 락을 잡지 않아 대기 자체가 사라지고, 순환 고리가 생기지 않는다.
+
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1
+    participant DB as DB Server
+    participant T2 as 트랜잭션 2
+    T1->>DB: UPDATE A
+    Note over DB: 🔒 A 락 획득
+    T2->>DB: SELECT A
+    Note over DB: MVCC로 즉시 읽기 (Undo Log, 대기 없음)
+    DB-->>T2: 이전 버전 반환
+    Note over T1,T2: ✅ 읽기가 락을 안 기다림 → 순환 고리 없음 = 데드락 없음
+```
+
