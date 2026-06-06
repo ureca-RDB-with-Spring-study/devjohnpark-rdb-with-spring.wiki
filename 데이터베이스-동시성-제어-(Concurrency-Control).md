@@ -117,16 +117,74 @@ SELECT balance FROM accounts WHERE account_id = 'A' FOR UPDATE; // 배타락
 
 **MVCC는 데이터를 덮어쓰지 않고 변경 이전 버전을 Undo Log에 남겨둔다. 그러면 읽는 쪽은 락(Lock)을 걸 필요 없이, 자기 스냅샷 시점에 맞는 버전을 Undo Log에서 꺼내 읽으면 된다.** 
 
-**이를 통해 읽기와 쓰기가 서로 덜 막히게 해서 동시성을 높일수있다.**
+이를 통해 '**읽기와 쓰기가 서로 덜 막히게**' 해서 동시성을 높일수있다.
 * 같은 행에 대해 읽기 트랜잭션이 열려 있어도, 다른 트랜잭션이 그 행을 쓸 수 있다.
 * 같은 행에 대해 쓰기 트랜잭션이 열려 있어도, 다른 트랜잭션이 그 행을 읽을 수 있다.
 
-| MVCC 이점   | 시퀀스 다이어그램이 보여주는 핵심        |
+### MVCC의 이점과 원리 요약 
+
+이밖에 동시성 뿐만 아니라 여러 핵심 이점이 있다.
+
+| MVCC 이점   | 원리                        |
 | --------- | ------------------------- |
 | 1. 동시성 향상 | 읽기가 락을 안 잡아 쓰기와 동시에 진행    |
 | 2. 일관된 읽기 | 스냅샷 기준으로 커밋된 데이터만 가시성     |
 | 3. 롤백 지원  | 읽기용 Undo Log를 롤백에도 재사용    |
 | 4. 데드락 감소 | 읽기가 락 경쟁에서 빠져 순환 대기 고리 차단 |
+
+### MVCC 원리
+
+MVCC의 읽기는 “현재 DB 상태”를 무조건 보는 게 아니라 **현재 트래잭션의 read view 기준으로 볼 수 있는 버전**을 찾는 과정이다.
+
+```text
+[트랜잭션 시작 시점]
+1. trx 100: value='A' 생성/수정 후 COMMIT
+2. trx 150: value='B' 생성/수정 후 COMMIT
+
+3. trx 180: 실행 중, 아직 COMMIT 안 함
+4. trx 190: 실행 중, 아직 COMMIT 안 함
+5. trx 200: 실행 중, 아직 COMMIT 안 함
+
+6. T1: SELECT 실행
+-> ReadView 생성
+-> 실행 중인 trx 목록: 스냅샷 생성 당시 아직 실행 중이던 트랜잭션 ID 목록 (180, 190, 200)
+-> 이미 끝난 trx = 180보다 작은 trx_id는 무조건 보임 (100, 150)
+-> 다음 trx_id 후보 = 205 이상 trx_id는 무조건 안 보임
+
+7. trx 205: value='C' 생성/수정
+8. trx 300: value='D' 생성/수정
+```
+
+`UPDATE`가 발생하면 InnoDB는 최신 행을 바꾸고, 이전 버전은 `undo log`로 복원 가능하게 남긴다. 일반 `SELECT`는 행의 `DB_TRX_ID`를 현재 트랜잭션의 `read view`와 비교해서, 최신 버전이 보이면 바로 반환하고 보이지않다면 `DB_ROLL_PTR`를 따라 undo log에서 과거 버전을 재구성한다.
+```text
+[T1의 ReadView 기준]
+- trx 300 안 보임
+- trx 205 안 보임
+- trx 150 보임 (보이므로 즉각 반환)
+- trx 100 보임
+  
+  
+[Undo log chain]
+현재 행, clustered index
+id=1, value='D', DB_TRX_ID=300, DB_ROLL_PTR -> undo#3
+-> 300 >= 205
+-> T1 ReadView 기준 안 보임
+
+undo#3
+이전 버전: value='C', DB_TRX_ID=205, DB_ROLL_PTR -> undo#2
+-> 205 >= 205
+-> T1 ReadView 기준 안 보임
+
+undo#2
+이전 버전: value='B', DB_TRX_ID=150, DB_ROLL_PTR -> undo#1
+-> 150 < 180
+-> T1 ReadView 기준 보임
+-> value='B' 반환
+```
+
+>**Undo Log**: "변경 이전 모습은 이랬다"는 이전 버전 기록이다. 앞서 본 MVCC 일관된 읽기에 쓰이고, 복구 시에는 다운 시점에 커밋되지 않았던(진행 중이던) 트랜잭션의 변경을 되돌리는(rollback) 데 쓰인다.
+
+
 ### 1. 동시성 향상: 읽기와 쓰기가 서로를 차단하지 않음
 
 읽기가 락을 잡지 않아, 쓰기와 읽기간에 동시에 진행되어도 둘 다 대기하지 않는다.
@@ -321,4 +379,12 @@ sequenceDiagram
     DB-->>T2: 이전 버전 반환
     Note over T1,T2: ✅ 읽기가 락을 안 기다림 → 순환 고리 없음 = 데드락 없음
 ```
+
+---
+## 참고
+
+* [InnoDB Multi-Versioning](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html)
+* [Consistent Nonlocking Reads](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html)
+* [Transaction Isolation Levels](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html)
+
 
