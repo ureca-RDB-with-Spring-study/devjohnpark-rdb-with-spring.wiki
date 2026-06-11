@@ -1,278 +1,396 @@
-## 3가지 동시성 문제
+## 동시성 제어 (Concurrency Control)
 
-### 1. Dirty Read
-
-T2가 T1의 미커밋 값(40000)을 읽고, 이후 T1이 롤백해 그 값이 무효가 된다.
+**시나리오**: A는 50000원 B는 20000원이 있다. A가 B에게 1만원을 이체하는 트랜잭션(T1)을 실행 중이다.`UPDATE`로 A의 잔고는 4만원으로 바뀌었지만, 아직 `COMMIT` 은 하지 않아 B의 잔고는 2만원인 '중간 상태'다.
 
 ```mermaid
 sequenceDiagram
-    participant T1 as 트랜잭션 1
-    participant DB as DB Server
-    participant T2 as 트랜잭션 2
-    Note over DB: 초기 A = 50000
-    T1->>DB: BEGIN
-    T1->>DB: UPDATE A = 40000 (미커밋)
-    T2->>DB: BEGIN
-    T2->>DB: SELECT A
-    DB-->>T2: 40000 (미커밋 값을 읽음)
-    Note over T2: ❌ 커밋 안 된 값을 신뢰
-    T1->>DB: ROLLBACK
-    Note over DB: A = 50000 (40000은 무효)
-    Note over T2: 존재한 적 없는 유령 값으로 판단함
+
+participant T1 as 트랜잭션 1 (이체)
+
+participant DB as DB Server
+
+participant T2 as 트랜잭션 2 (총잔고 계산)
+
+Note over T1,T2: ❌ 격리성 없음 (READ UNCOMMITTED, Dirty Read 발생)
+
+T1->>DB: BEGIN TRANSACTION
+
+T2->>DB: BEGIN TRANSACTION
+
+Note over DB: 초기 상태 A = 50000, B = 20000
+
+T1->>DB: UPDATE accounts SET balance = 40000<br/>WHERE account_id = 'A'
+
+Note over DB: 🔒 A 행에 배타락(X Lock) 획득<br/>다른 트랜잭션 UPDATE 불가
+
+DB-->>T1: A 잔고 50000 → 40000 변경 (미커밋)
+
+Note over T1: 아직 B에 입금 전<br/>COMMIT 안된 중간 상태
+
+T2->>DB: SELECT SUM(balance) FROM accounts
+
+Note over DB: READ UNCOMMITTED → 스냅샷 없이<br/>최신 버전(미커밋 포함) 그대로 읽음
+
+DB-->>T2: A = 40000 (미커밋), B = 20000<br/>총잔고 = 60000 반환
+
+Note over T2: 실제 확정 총잔고는 70000 이지만<br/>60000 이라는 잘못된 결과 → Dirty Read 발생
+
+T1->>DB: UPDATE accounts SET balance = 30000<br/>WHERE account_id = 'B'
+
+Note over DB: 🔒 B 행에 배타락(X Lock) 획득
+
+T1->>DB: COMMIT
+
+Note over DB: 🔓 A, B 행 배타락 해제
+
+DB-->>T1: A = 40000, B = 30000 확정
+
+Note over T1,T2: ✅ 격리성 있음 (READ COMMITTED)
+
+T1->>DB: BEGIN TRANSACTION
+
+T2->>DB: BEGIN TRANSACTION
+
+Note over DB: 초기 상태 A = 50000, B = 20000
+
+T1->>DB: UPDATE accounts SET balance = 40000<br/>WHERE account_id = 'A'
+
+Note over DB: 🔒 A 행에 배타락(X Lock) 획득<br/>다른 트랜잭션 UPDATE 불가
+
+DB-->>T1: A 잔고 50000 → 40000 변경 (미커밋)
+
+Note over T1: 아직 B에 입금 전<br/>COMMIT 안된 중간 상태
+
+T2->>DB: SELECT SUM(balance) FROM accounts
+
+Note over DB: 일반 SELECT는 락을 보지 않음<br/>스냅샷(Read View) 기준으로 T1의 변경이 보이는지 판단<br/>T1은 아직 COMMIT 전이므로 현재 버전은 보이지 않음<br/>Undo Log에서 커밋된 이전 버전 A = 50000 재구성 후 반환
+
+DB-->>T2: A = 50000 (커밋 전 원본), B = 20000<br/>총잔고 = 70000 반환
+
+Note over T2: 스냅샷에 보이는 커밋된 버전을 읽음<br/>정확한 총잔고 70000 → Dirty Read 없음
+
+T1->>DB: UPDATE accounts SET balance = 30000<br/>WHERE account_id = 'B'
+
+Note over DB: 🔒 B 행에 배타락(X Lock) 획득
+
+T1->>DB: COMMIT
+
+Note over DB: 🔓 A, B 행 배타락 해제
+
+DB-->>T1: A = 40000, B = 30000 확정
 ```
 
-### 2. Non-Repeatable Read
 
-T1이 같은 행을 두 번 읽는 사이 T2가 값을 바꾸고 커밋해, 두 결과가 달라진다.
+### 동시성 제어를 위한 Lock과 MVCC 
 
-```mermaid
-sequenceDiagram
-    participant T1 as 트랜잭션 1
-    participant DB as DB Server
-    participant T2 as 트랜잭션 2
-    Note over DB: 초기 A = 50000
-    T1->>DB: BEGIN
-    T1->>DB: SELECT A
-    DB-->>T1: 50000
-    T2->>DB: UPDATE A = 40000
-    T2->>DB: COMMIT
-    Note over DB: A = 40000 확정
-    T1->>DB: SELECT A (같은 행 재조회)
-    DB-->>T1: 40000
-    Note over T1: ❌ 같은 트랜잭션, 같은 행인데 값이 다름
+MySQL InnoDB 동시성 제어는 Lock과 MVCC를 사용한다.
+
+### Lock / MVCC 적용 쿼리 예시
+
+```mysql
+-- 락 없는 읽기 (MVCC): 스냅샷 데이터 반환
+SELECT balance FROM accounts WHERE account_id = 'A';
+
+-- 락 있는 읽기: 현재 최신 데이터 반환
+SELECT balance FROM accounts WHERE account_id = 'A' FOR SHARE;  -- 공유락
+SELECT balance FROM accounts WHERE account_id = 'A' FOR UPDATE; -- 배타락
 ```
 
-### 3. Phantom Read
-
-T1이 같은 조건의 범위를 두 번 조회하는 사이 T2가 조건에 맞는 행을 INSERT해, 결과 행 수가 달라진다.
-
-```mermaid
-sequenceDiagram
-    participant T1 as 트랜잭션 1
-    participant DB as DB Server
-    participant T2 as 트랜잭션 2
-    Note over DB: balance>10000 인 행: 2건
-    T1->>DB: BEGIN
-    T1->>DB: SELECT * WHERE balance>10000
-    DB-->>T1: 2건 반환
-    T2->>DB: INSERT balance=15000
-    T2->>DB: COMMIT
-    Note over DB: 조건 충족 행: 3건
-    T1->>DB: SELECT * WHERE balance>10000 (재조회)
-    DB-->>T1: 3건 반환 (유령 행 등장)
-    Note over T1: ❌ 없던 행이 새로 나타남
-```
-
+* 일반 `SELECT`는 Lock 없이 MVCC 스냅샷에서 읽는 **consistent (nonlocking) read**를 수행한다. 
+* 반면 `SELECT ... FOR UPDATE` / `FOR SHARE` 같은 **locking read**는 스냅샷을 우회해 가장 최근 커밋된 버전을 읽고 락을 획득한다.
 
 ---
-## 4가지 표준 격리 수준으로 동시성 문제 해결
+## Lock
 
-### 1. READ UNCOMMITTED
+| 락 종류 | 영문                      | 획득 시점                        | 다른 트랜잭션 읽기 | 다른 트랜잭션 쓰기 |
+| ---- | ----------------------- | ---------------------------- | ---------- | ---------- |
+| 공유락  | Shared Lock (S Lock)    | `SELECT FOR 서SHARE`          | ✅ 가능       | ❌ 불가       |
+| 배타락  | Exclusive Lock (X Lock) | `UPDATE`, `DELETE`, `INSERT` | ❌ 불가       | ❌ 불가       |
 
-스냅샷 없이 행 데이터를 읽어서 아무것도 막지 못해 Dirty Read가 발생한다.
+* **공유락(Shared Lock)**: 한 트랜잭션이 데이터를 읽는 동안 다른 트랜잭션이 쓰지 못하도록 차단하는 락
+* **베타락(Exclusive Lock)**: 한 트랜잭션이 데이터를 쓰기하는 동안 다른 트랜잭션이 읽거나 쓰지 못하도록 차단하는 락
 
-```mermaid
-sequenceDiagram
-    participant T1 as 트랜잭션 1
-    participant DB as DB Server
-    participant T2 as 트랜잭션 2 (RU)
-    Note over DB: 초기 A = 50000
-    T1->>DB: UPDATE A = 40000 (미커밋)
-    T2->>DB: SELECT A
-    Note over DB: 스냅샷 없이 최신(미커밋) 읽음
-    DB-->>T2: 40000
-    Note over T2: ❌ Dirty Read 그대로 발생
-    T1->>DB: ROLLBACK
+이렇게 Lock 방식은 아래처럼 읽기와 쓰기가 끊임없이 서로를 기다리다가 동시성이 급격히 떨어진다. 
+
+---
+## MVCC (Multi-Version Concurrency Control)
+
+1. MySQL InnoDB의 MVCC 구현 방식은 **쓰기시 데이터를 변경하기전에 이전 버전을 Undo Log에 남겨둔다.** 
+2. 이후 트랜잭션 내에서 읽기시 스냅샷(Read View) 를 생성한다. 
+3. 쓰기 작업시 행이 잠기지만 읽기는 막히지 않고 스냅샷 시점에 맞는 버전을 Undo Log에서 읽을수있다.
+
+이를 통해 '**읽기와 쓰기가 서로 덜 막히게**' 해서 동시성을 높일수있다.
+* 같은 행에 대해 쓰기 트랜잭션이 열려 있어도, 다른 트랜잭션이 그 행을 읽을 수 있다.
+* 같은 행에 대해 읽기 트랜잭션이 열려 있어도, 다른 트랜잭션이 그 행을 쓸 수 있다.
+
+### MVCC의 이점과 원리 요약 
+
+이밖에 동시성 뿐만 아니라 여러 핵심 이점이 있다.
+
+| MVCC 이점   | 원리                        |
+| --------- | ------------------------- |
+| 1. 동시성 향상 | 읽기가 락을 걸리지 않아 쓰기와 동시에 진행  |
+| 2. 일관된 읽기 | 스냅샷 기준으로 커밋된 데이터만 가시성     |
+| 3. 데드락 감소 | 읽기가 락 경쟁에서 빠져 순환 대기 고리 차단 |
+
+### MVCC 원리
+
+MVCC의 읽기는 “현재 DB 상태”를 무조건 보는 게 아니라 **현재 트래잭션의 스냅샷(read view) 기준으로 볼 수 있는 버전**을 찾는 과정이다.
+
+격리 수준에 따라 트랜잭션내에서 읽기시 스냅샷 시점이 다르다. 격리 수준에 따라 돌아가는 과거 시점이 달라지기 때문이다.
+- REPEATABLE READ: 처음 SELECT 시점 스냅샷 유지
+- READ COMMITTED에서는 SELECT마다 스냅샷 생성
+
+```text
+1. trx 100: value='A' 생성/수정 후 COMMIT
+2. trx 150: value='B' 생성/수정 후 COMMIT
+
+3. trx 180: 실행 중, 아직 COMMIT 안 함 (쓰기)
+4. trx 190: 실행 중, 아직 COMMIT 안 함 (쓰기)
+5. trx 200: 실행 중, 아직 COMMIT 안 함 (쓰기)
+
+6. T1: SELECT 실행
+-> ReadView 생성 
+	- REPEATABLE READ: 처음 SELECT 시점 스냅샷 유지
+	- READ COMMITTED: SELECT마다 스냅샷 생성
+-> 실행 중인 trx 목록: 스냅샷 생성 당시 아직 실행 중이던 트랜잭션 ID 목록 (180, 190, 200)
+-> 이미 끝난 trx = 180보다 작은 trx_id는 무조건 보임 (100, 150)
+-> 다음 trx_id 후보 = 205 이상 trx_id는 무조건 안 보임
+
+7. trx 205: value='C' 생성/수정
+8. trx 300: value='D' 생성/수정
 ```
 
-### 2. READ COMMITTED
+`UPDATE`가 발생하면 InnoDB는 최신 행을 바꾸고, 이전 버전은 `undo log`로 복원 가능하게 남긴다. 일반 `SELECT`시 생성된 `ReadView`와 `undo log`에서 각 행의 `DB_TRX_ID`를 비교한다. 그래서 최신 버전이 보이면 바로 반환하고 보이지않다면 `DB_ROLL_PTR`를 따라 undo log에서 과거 버전을 재구성한다.
 
-**스냅샷을 매 SELECT마다 새로 잡는다**. 그래서 첫 조회와 두 번째 조회 사이에 다른 트랜잭션이 값을 바꾸고 커밋하면, 두 번째 조회는 **새 스냅샷**으로 그 최신 커밋을 반영해버린다. 이를 통해 Dirty Read를 방지한다.
+```text
+[T1의 ReadView 기준]
+- trx 300 안 보임
+- trx 205 안 보임
+- trx 150 보임 (보이므로 즉각 반환)
+- trx 100 보임
+  
+[Undo log chain]
+현재 행, clustered index
+id=1, value='D', DB_TRX_ID=300, DB_ROLL_PTR -> undo#3
+-> 300 
+-> 205 이상, T1 ReadView 기준 안 보임
 
-```mermaid
-sequenceDiagram
-    participant T1 as 트랜잭션 1 (RC)
-    participant DB as DB Server
-    participant T2 as 트랜잭션 2
-    Note over DB: 초기 A = 50000
-    T1->>DB: SELECT A
-    Note over DB: 커밋된 값만 (매번 새 스냅샷)
-    DB-->>T1: 50000
-    T2->>DB: UPDATE A = 40000
-    T2->>DB: COMMIT
-    T1->>DB: SELECT A (재조회)
-    Note over DB: 새 스냅샷 → 최신 커밋 반영
-    DB-->>T1: 40000
-    Note over T1: ✅ Dirty Read 없음 / ❌ Non-Repeatable 발생
+undo#3
+이전 버전: value='C', DB_TRX_ID=205, DB_ROLL_PTR -> undo#2
+-> 205
+-> 205 이상, T1 ReadView 기준 안 보임
+
+undo#2
+이전 버전: value='B', DB_TRX_ID=150, DB_ROLL_PTR -> undo#1
+-> 150
+-> 180 미만, T1 ReadView 기준 보임
+-> value='B' 반환
 ```
 
-### 3. REPEATABLE READ
 
-메커니즘은 READ COMMITTED와 같은 MVCC 스냅샷인데, **스냅샷을 잡는 시점이 다르다.** 매번 새로 잡는 게 아니라, **트랜잭션 내 첫 일관된 읽기 때 잡은 스냅샷 하나를 트랜잭션이 끝날 때까지 유지**합니다. 이를 통해 Non-Repeatable Read까지 방지한다.
+>**Undo Log**: "변경 이전 모습은 이랬다"는 이전 버전 기록이다. 앞서 본 MVCC에서는 **현재 트랜잭션의 스냅샷(READ VIEW) 기준으로 볼 수 있는 버전을 찾아서 일관된 읽기**에 쓰이고, 복구(ROLLBACK) 시에는 **현재 트랜잭션이 수행한 변경을 취소해서** 변경전 상태를 찾아 되돌리는데 쓰인다.
+
+
+### 1. 동시성 향상: 읽기와 쓰기가 서로를 차단하지 않음
+
+읽기가 락을 잡지 않아, 쓰기와 읽기 간에 동시에 진행되어도 둘 다 대기하지 않는다.
+
+#### 동일 행 쓰기 중 읽기 가능
+
+```mermaid
+
+sequenceDiagram
+
+participant T1 as 트랜잭션 1 (쓰기, 먼저 시작)
+
+participant DB as DB Server
+
+participant T2 as 트랜잭션 2 (읽기, 나중에 옴)
+
+Note over DB: 초기 A = 50000 (DB_TRX_ID = T0, 커밋됨)
+
+T1->>DB: BEGIN
+
+T1->>DB: UPDATE accounts SET balance=40000 WHERE id='A'
+
+Note over DB: 🔒 A 행에 X락 획득<br/>최신=40000(T1), 이전 50000은 Undo Log에
+
+DB-->>T1: 변경 완료 (미커밋, 락 계속 보유)
+
+T2->>DB: BEGIN
+
+T2->>DB: SELECT balance WHERE id='A'
+
+Note over DB: 일반 SELECT → X락 보지도 않음<br/>스냅샷 기준 T1 미커밋 → 최신 비가시<br/>Undo Log에서 이전 버전 복원
+
+DB-->>T2: 50000 반환 (대기 없음!)
+
+Note over T1,T2: ✅ T1은 X락 쥔 채 작업 계속, T2는 막힘 없이 읽음<br/>= 쓰기가 열려 있어도 읽기 가능
+
+T1->>DB: COMMIT
+
+Note over DB: 🔓 X락 해제, A=40000 확정
+
+```
+
+
+#### 동일 행 읽기 중 쓰기 가능
 
 ```mermaid
 sequenceDiagram
-    participant T1 as 트랜잭션 1 (RR)
+
+participant T1 as 트랜잭션 1 (읽기, 먼저 시작)
+
+participant DB as DB Server
+
+participant T2 as 트랜잭션 2 (쓰기, 나중에 옴)
+
+Note over DB: 초기 A = 50000 (DB_TRX_ID = T0, 커밋됨)
+
+T1->>DB: BEGIN
+
+T1->>DB: SELECT balance WHERE id='A'
+
+Note over DB: 일반 SELECT → 락 안 잡음<br/>스냅샷 확보, 50000 읽음
+
+DB-->>T1: 50000 반환
+
+Note over T1: 트랜잭션 계속 열려 있음<br/>(락 보유 없음)
+
+T2->>DB: BEGIN
+
+T2->>DB: UPDATE accounts SET balance=40000 WHERE id='A'
+
+Note over DB: A 행에 X락 요청<br/>→ 걸린 락 없음 (T1이 안 잡았으니까)
+
+DB-->>T2: 🔒 X락 즉시 획득, 40000 변경 (대기 없음!)
+
+Note over T1,T2: ✅ T1은 계속 읽기 상태, T2는 막힘 없이 씀<br/>= 읽기가 열려 있어도 쓰기 가능
+
+T2->>DB: COMMIT
+
+Note over DB: 🔓 X락 해제, A=40000 확정
+```
+
+### 2. 일관된 읽기(consistent read) 보장: 자기 스냅샷 시점의 데이터를 봄
+
+다른 트랜잭션이 동시에 데이터를 바꿔도, 각 트랜잭션은 자기 스냅샷 기준의 일관된 시점 데이터를 본다.
+
+#### Dirty Read 방지
+
+T2가 미커밋 변경(40000)을 읽지 않고, 커밋된 값(50000)을 본다.
+
+
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1 (읽기)
     participant DB as DB Server
-    participant T2 as 트랜잭션 2
+    participant T2 as 트랜잭션 2 (쓰기)
+    Note over DB: 초기 A = 50000 (커밋됨)
+    T1->>DB: BEGIN
+    T2->>DB: BEGIN
+    T2->>DB: UPDATE A = 40000 (미커밋)
+    Note over DB: 🔒 X락, 이전 50000은 Undo Log에
+    T1->>DB: SELECT A (일반)
+    Note over DB: 스냅샷 기준 T2 미커밋 → 40000 비가시<br/>Undo Log에서 커밋된 50000 복원
+    DB-->>T1: 50000 반환
+    Note over T1: ✅ 미커밋 값(40000) 안 봄 = Dirty Read 방지
+    T2->>DB: ROLLBACK
+    Note over DB: A = 50000 (만약 T1이 40000 봤다면 유령 값이 됐을 것)
+```
+
+
+#### Non-Repeatable Read 방지
+
+T1이 같은 행을 두 번 읽는 사이 T2가 바꾸고 커밋해도, T1은 첫 스냅샷 기준 같은 값을 본다.
+
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1 (읽기, RR)
+    participant DB as DB Server
+    participant T2 as 트랜잭션 2 (쓰기)
     Note over DB: 초기 A = 50000
+    T1->>DB: BEGIN
     T1->>DB: SELECT A (첫 스냅샷 고정)
     DB-->>T1: 50000
     T2->>DB: UPDATE A = 40000
     T2->>DB: COMMIT
     Note over DB: A = 40000 확정
-    T1->>DB: SELECT A (재조회)
+    T1->>DB: SELECT A (같은 트랜잭션 내 재조회)
     Note over DB: 첫 스냅샷 기준 → 40000 비가시
     DB-->>T1: 50000 (처음과 동일)
-    Note over T1: ✅ Non-Repeatable Read 방지
+    Note over T1: ✅ 두 번 읽어도 같은 값 = Non-Repeatable Read 방지
+    T1->>DB: COMMIT
 ```
 
-### 4. SERIALIZABLE
 
-앞선 3개의 수준은 읽기 방식을 조절했지만, SERIALIZABLE은 **읽기에 락을 입히는** 방식을 얹는다. 일반 SELECT를 `SELECT ... FOR SHARE`로 암묵 변환해 읽는 행에 공유락을 건다.
+### 3. 롤백 지원: Undo Log가 읽기 일관성과 복원에도 쓰임
 
-이렇게 하면 **내가 읽은 데이터를 내 트랜잭션이 끝날 때까지 다른 트랜잭션이 수정/삭제하지 못하고**, 범위 조회의 경우 그 범위에 다른 트랜잭션이 새 행을 **INSERT하지도 못한다.** 읽기와 쓰기가 양방향으로 직렬화되어, 동시 실행이 순차 실행과 같아져서 Dirty/Non-Repeatable/Phantom Read 모두 방지한다.
+A가 B에게 1만원 이체 중, B 입금 단계에서 오류가 나 트랜잭션 전체를 되돌리기위해 이전 버전(Undo Log)로 A와 B 모두 원래 값으로 복원한다.
 
 ```mermaid
 sequenceDiagram
-    participant T1 as 트랜잭션 1 (Serializable)
+    participant T1 as 트랜잭션 1 (이체)
+    participant DB as DB Server
+    participant U as Undo Log
+    Note over DB: 초기 A = 50000, B = 20000
+    T1->>DB: BEGIN
+    T1->>DB: UPDATE A = 40000 (출금)
+    DB->>U: A 이전 버전 50000 보관
+    T1->>DB: UPDATE B = ... (입금 시도)
+    Note over DB,T1: ❌ 오류 발생 (제약 위반/장애 등)
+    T1->>DB: ROLLBACK
+    U->>DB: A를 50000으로 복원
+    Note over DB: ✅ A = 50000, B = 20000 (이체 전으로 원복)
+    Note over U: 읽기 일관성에 쓰던 Undo Log가 롤백 복원에도 그대로 사용됨
+```
+
+### 4. 데드락 감소: 읽기가 락 경쟁에서 빠짐
+
+락 기반에서는 읽기끼리도 X락을 기다리며 순환 대기(교착)가 생기지만, MVCC에서는 읽기가 락을 안 잡아 그 고리가 끊긴다.
+
+#### Lock만 사용 시: 데드락 발생
+
+읽기마저 락을 기다리다 서로 맞물려 교착 상태에 빠진다.
+
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1
     participant DB as DB Server
     participant T2 as 트랜잭션 2
-    Note over DB: balance>10000 인 행: 2건
-    T1->>DB: SELECT * WHERE balance>10000
-    Note over DB: 🔒 범위에 Next-Key Lock (gap 포함)
-    DB-->>T1: 2건
-    T2->>DB: INSERT balance=15000
-    Note over DB: ⏳ gap에 막힘 → T1 끝까지 대기
-    T1->>DB: SELECT * WHERE balance>10000 (재조회)
-    DB-->>T1: 2건 (유령 행 없음)
-    Note over T1: ✅ Phantom Read 방지
-    T1->>DB: COMMIT
-    Note over DB: 🔓 락 해제 → T2 INSERT 진행
+    T1->>DB: UPDATE A
+    Note over DB: 🔒 A 락 획득
+    T2->>DB: SELECT A
+    Note over DB: ⏳ A 락 대기 (읽기도 락 필요)
+    T2->>DB: UPDATE B
+    Note over DB: 🔒 B 락 획득
+    T1->>DB: SELECT B
+    Note over DB: ⏳ B 락 대기
+    Note over T1,T2: ❌ T1은 B를, T2는 A를 기다림 → 데드락
 ```
 
+#### MVCC 사용 시: 데드락 없음
 
----
-## 정리
+읽기가 락을 잡지 않아 대기 자체가 사라지고, 순환 고리가 생기지 않는다.
 
-| 격리 수준            | 막는 문제                 | 핵심 동작                                       |
-| ---------------- | --------------------- | ------------------------------------------- |
-| READ UNCOMMITTED | (없음)                  | 안막음 (미커밋 값을 그대로 읽음)                         |
-| READ COMMITTED   | Dirty Read            | 커밋된 것만 봄 (매 조회마다 새 스냅샷)                     |
-| REPEATABLE READ  | + Non-Repeatable Read | 본 것을 고정 (첫 스냅샷 고정으로 재조회해도 동일)               |
-| SERIALIZABLE     | + Phantom Read        | 본 것을 락으로 보호 (범위에 Next-Key Lock으로 INSERT 차단) |
-
-아래로 갈수록 위 수준이 막던 것에 더해 하나씩 더 누적되어 막는다. 각 다이어그램에서 **그 수준이 새로 차단하는 문제**가 핵심이다.
-
-**InnoDB REPEATABLE READ기 표준보다 강하다. SERIALIZABLE에서 보인 Next-Key Lock에 의한 Phantom 방지는 MySQL의 InnoDB 엔진에서는 REPEATABLE READ에서도 대부분 작동한다.** 
-
----
-## 실무에서의 격리 수준 선택
-
-### 기본 격리 수준 `REPEATABLE READ` 
-
-특별한 이유가 없다면 MySQL의 기본 격리 수준인 `REPEATABLE READ` 를 그대로 사용하는 것을 권장한다. 트래픽이 매우 많고 단순 조회 위주의 웹 애플리케이션이라면 `READ COMMITTED` 을 고려할 수 있다.
-
-`REPEATABLE READ` 는 데이터 정합성과 동시성 사이에서 매우 합리적인 균형을 제공한다. 한 트랜잭션이 시작되면 그 트랜잭션이 끝날 때까지 다른 트랜잭션의 변경 사항에 영향을 받지 않고 일관된 데이터를 조회할 수 있다. 심지어 MySQL의 InnoDB 엔진은 갭 락(Gap Lock) 덕분에 다른 데이터베이스라면 막지 못했을 팬텀 리드까지 대부분 막아주니, 웬만한 비즈니스 로직에서는 충분히 안정적이다.
-
-### `READ UNCOMMITTED`로 낮추는 것을 고려하는 경우
-
-제든 사라질 수 있는 '더러운' 데이터 (Dirty Data)를 읽는 것을 허용하므로 거의 사용 않한다. 이 때문에 데이터 정합성의 매우 심각한 문제가 발생한다.
-
-MySQL을 포함한 현대의 데이터베이스들은 다양한 최적화 기법을 제공하기 때문에 다음 단계인 `READ COMMITTED` 와 성능 차이가 거의 나지 않는다. (약 0 ~ 3%)
-
-**대용량 데이터에 대한 실시간 집계나 통계 작업을 수행**: 상품의 대략적인 평균 가격 추이와 같이 대용량 통계 데이터의 경향을 파악할때는 롤백되어도 영향을 거의 받지 않고 정합성이 중요하지 않으므로 `READ UNCOMMITTED`가 적절할수있다.
-
-이를 통해 다른 트랜잭션이 특정 상품의 가격을 수정하는 동안 락을 기다리지 않고 즉각 데이터를 읽어올수있다. **하지만 대부분 실무에서 사용하는 것을 지양한다. 보통 데이터베이스를 복제한 Replica를 따로 구축해서 그곳에서 자유롭게 쿼리를 실행하는 것이 안정적이고 일반적인 방법이다.**
-
-### `READ COMMITTED`를 고려해야 하는 경우
-
-`READ COMMITTED`는 데이터 일관성보다 **성능과 동시성(Concurrency)** 이 더 중요한 환경에서 고려할 수 있는 격리 수준이다.
-
-특히 약간의 데이터 비일관성(`Non-Repeatable Read`)을 허용할 수 있는 경우, 더 높은 처리량(Throughput)을 얻을 수 있다.
-
-
-#### 적합한 환경
-
-대부분의 웹 서비스는 '하나의 요청 = 하나의 짧은 트랜잭션' 형태로 동작한다. 
-
-- 상품 목록 조회
-- 게시글 조회
-- 사용자 정보 조회
-- 주문 내역 조회
-
-위의 경우 하나의 트랜잭션이 매우 짧게 유지되므로 동일 트랜잭션 내에서 같은 `SELECT`를 여러 번 실행하는 경우가 드물다. 따라서 `Non-Repeatable Read`가 실제 문제로 이어질 가능성이 낮다.
-
-이때, `READ COMMITTED`으로 낮추면 불필요한 락 사용이 줄어들어 다른 트랜잭션이 대기하는 시간이 감소한다. 이는 데이터베이스의 전체적인 처리량(Throughput) 향상으로 이어진다. 그래서 주요 DBMS들은 기본적으로 `READ COMMITTED`를 사용한다.
-
-| DBMS                 | 기본 격리 수준        |
-| -------------------- | --------------- |
-| Oracle Database      | READ COMMITTED  |
-| PostgreSQL           | READ COMMITTED  |
-| Microsoft SQL Server | READ COMMITTED  |
-| MySQL                | REPEATABLE READ |
-
-#### 성능 향상
-
-일반적으로 높은 동시성 환경에서는 다음 정도의 성능 향상을 기대할 수 있다.
-
-| 환경          | 예상 처리량 향상      |
-| ----------- | -------------- |
-| 일반적인 서비스    | 10% ~ 30%      |
-| 락 경합이 심한 환경 | 30% 이상 가능      |
-| 읽기 위주 서비스   | 차이가 크지 않을 수 있음 |
-
-> 실제 성능 향상 폭은 애플리케이션의 쿼리 패턴, 데이터 경쟁 정도, 트랜잭션 길이에 따라 크게 달라진다.
-
-
-### `SERIALIZABLE`을 고려해야 하는 경우
-
-`SERIALIZABLE`은 데이터 정합성(Consistency)이 최우선이며, 아주 작은 데이터 불일치도 허용할 수 없는 환경에서 사용하는 가장 강력한 격리 수준이다.
-
-#### 적합한 환경
-
-절대적인 정합성이 필요한 업무는 `SERIALIZABLE` 설정을 고려해볼많다다.
-
-* 여러 사용자가 동시에 하나의 은행 계좌에서 돈을 인출
-* 초당 수십 건의 주문이 몰리는 한정 수량 상품의 재고를 차감하는 로직
-
-#### 성능 저하
-
-논리적으로는 모든 트랜잭션이 한 줄로 줄을 서서 처리되는 것과 유사하다. 동시성이 현저히 떨어져서 시스템 전체 성능에 병목이 될 가능성이 매우 높다. 따라서 `SERIALIZABLE` 은 정말 다른 방법이 없을 때 사용하는 최후의 수단으로 생각해야 한다.
-
-#### 실무에서 해결 방안
-
-실무에서는 `SERIALIZABLE`을 사용하는 대신 필요한 데이터에만 락을 적용하는 방식을 선호한다.
-
-* **비관적 락 (Pessimistic Lock)**: 특정 데이터를 조회하는 순간 락을 획득
-	* 충돌 가능성이 높은 경우 유리
-	- 즉시 락 획득
-	- 데이터 정합성 보장
-* **낙관적 락 (Optimistic Lock)**: 버전 번호를 이용하여 충돌 여부를 검사
-	- 락을 거의 사용하지 않음
-	- 동시성이 높음
-	- 충돌 시 재시도 필요
-
-```sql
--- 비관적 락(Pessimistic Lock)
-SELECT *
-FROM account
-WHERE id = 1
-FOR UPDATE;
-
--- 낙관적 락 (Optimistic Lock)
-UPDATE account
-SET balance = 5000,
-    version = 6
-WHERE id = 1
-  AND version = 5;
+```mermaid
+sequenceDiagram
+    participant T1 as 트랜잭션 1
+    participant DB as DB Server
+    participant T2 as 트랜잭션 2
+    T1->>DB: UPDATE A
+    Note over DB: 🔒 A 락 획득
+    T2->>DB: SELECT A
+    Note over DB: MVCC로 즉시 읽기 (Undo Log, 대기 없음)
+    DB-->>T2: 이전 버전 반환
+    Note over T1,T2: ✅ 읽기가 락을 안 기다림 → 순환 고리 없음 = 데드락 없음
 ```
 
-
-### 정리
-
-1. REPEATABLE READ 또는 READ COMMITTED 사용  
-2. 필요한 곳에만 비관/낙관적 락 적용  
-3. 그래도 해결되지 않을 때 SERIALIZABLE 검토
-
 ---
+## 참고
+
+* [InnoDB Multi-Versioning](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html)
+* [Consistent Nonlocking Reads](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html)
+* [Transaction Isolation Levels](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html)
+
